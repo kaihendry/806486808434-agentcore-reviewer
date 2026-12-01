@@ -2,7 +2,7 @@
 
 Open a pull request against `main` in `kaihendry/example` to request a review. The GitHub App `806486808434-agentcore-reviewer[bot]` posts an approval on the reviewed commit or comments with its reason for withholding approval. A collaborator merges the PR. The bot’s approval alone satisfied the rule on PR #1. [Verified review](https://github.com/kaihendry/example/pull/1#pullrequestreview-6129110048)
 
-GitHub sends a signed repository webhook to a Lambda function URL. The receiver verifies the signature and puts the PR number and commit SHAs on an SQS FIFO queue. A worker fetches the diff from GitHub, checks it against GitHub’s file and line counts, and sends it to Amazon Nova 2 Lite on Bedrock through AgentCore Runtime. Before posting, the worker checks the PR’s head and base again. The service runs in AWS account `806486808434`, region `eu-west-1`.
+GitHub sends a signed repository webhook to a Lambda function URL. The receiver verifies the signature and puts the PR number and commit SHAs on an SQS FIFO queue. A worker fetches the diff from GitHub, checks it against GitHub’s file and line counts, and sends it to Claude Sonnet 5.5 on Bedrock through AgentCore Runtime. Before posting, the worker checks the PR’s head and base again. The service runs in AWS account `806486808434`, region `eu-west-1`.
 
 ## Set up the target repository
 

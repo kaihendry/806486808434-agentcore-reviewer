@@ -16,8 +16,8 @@ export class AgentCoreStack extends Stack {
     const app = new AgentCoreApplication(this, 'Application', props.application);
     const runtime = app.runtime('agent');
     runtime.grant(['bedrock:InvokeModel'], [
-      `arn:aws:bedrock:${this.region}:${this.account}:inference-profile/eu.amazon.nova-2-lite-v1:0`,
-      'arn:aws:bedrock:eu-*::foundation-model/amazon.nova-2-lite-v1:0',
+      `arn:aws:bedrock:${this.region}:${this.account}:inference-profile/eu.anthropic.claude-sonnet-5-5`,
+      'arn:aws:bedrock:eu-*::foundation-model/anthropic.claude-sonnet-5-5',
     ]);
     const hookSecret = new sm.Secret(this, 'HookSecret', {
       generateSecretString: { passwordLength: 64, excludePunctuation: true },

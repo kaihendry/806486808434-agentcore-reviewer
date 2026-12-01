@@ -1,0 +1,13 @@
+{
+  "name": "example-reviewer-webhook",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@aws-sdk/client-bedrock-agentcore": "3.1182.0",
+    "@aws-sdk/client-secrets-manager": "3.1182.0",
+    "@aws-sdk/client-sqs": "3.1182.0"
+  }
+}

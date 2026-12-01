@@ -44,8 +44,9 @@ export class AgentCoreStack extends Stack {
     const worker = new lambda.Function(this, 'Review', {
       runtime: lambda.Runtime.NODEJS_22_X, handler: 'worker.handler', code,
       timeout: Duration.minutes(2), memorySize: 512,
-      environment: { APP_SECRET: appSecret.secretName, RUNTIME_ARN: runtime.runtimeArn },
+      environment: { APP_SECRET: appSecret.secretName, RUNTIME_ARN: runtime.runtimeArn, QUEUE_URL: queue.queueUrl },
     });
+    queue.grantSendMessages(worker);
     runtime.grantInvoke(worker);
     appSecret.grantRead(worker);
     worker.addEventSource(new sources.SqsEventSource(queue, { batchSize: 1 }));

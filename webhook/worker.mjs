@@ -1,5 +1,7 @@
 import { reviewBody } from './review-format.mjs';
-import { createSign, randomUUID } from 'node:crypto';
+import { appJwt, checkName } from './github-app.mjs';
+import { checkPR, enqueue } from './jobs.mjs';
+import { randomUUID } from 'node:crypto';
 import { BedrockAgentCoreClient, InvokeAgentRuntimeCommand } from '@aws-sdk/client-bedrock-agentcore';
 import { GetSecretValueCommand, SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
 
@@ -7,7 +9,6 @@ const secrets = new SecretsManagerClient();
 const runtime = new BedrockAgentCoreClient({ maxAttempts: 1 });
 const repo = '/repos/kaihendry/example';
 const maxBytes = 96000;
-const checkName = 'AgentCore review';
 const commentMarker = '<!-- example-reviewer:check-summary -->';
 
 async function github(path, token, options = {}) {
@@ -26,17 +27,14 @@ async function github(path, token, options = {}) {
 
 async function credentials() {
   const value = await secrets.send(new GetSecretValueCommand({ SecretId: process.env.APP_SECRET }));
-  const { id, pem, slug } = JSON.parse(value.SecretString);
-  const now = Math.floor(Date.now() / 1000);
-  const encode = obj => Buffer.from(JSON.stringify(obj)).toString('base64url');
-  const claims = encode({ alg: 'RS256', typ: 'JWT' }) + '.' + encode({ iat: now - 60, exp: now + 300, iss: id });
-  const jwt = claims + '.' + createSign('RSA-SHA256').update(claims).sign(pem, 'base64url');
+  const app = JSON.parse(value.SecretString);
+  const jwt = appJwt(app);
   const install = await (await github(repo + '/installation', jwt)).json();
   const permissions = { checks: 'write', pull_requests: 'write', contents: 'write' };
   const result = await github('/app/installations/' + install.id + '/access_tokens', jwt, {
     method: 'POST', body: JSON.stringify({ repository_ids: [1479056322], permissions }),
   });
-  return { token: (await result.json()).token, appId: install.app_id, bot: slug + '[bot]' };
+  return { token: (await result.json()).token, appId: install.app_id, bot: app.slug + '[bot]' };
 }
 
 function current(pr, job) {
@@ -130,11 +128,35 @@ function write(api, path, method, data) {
   return api(path, { method, body: JSON.stringify(data) }).then(response => response.json());
 }
 
+async function* checkRuns(api, endpoint, filter, appId, head) {
+  const query = new URLSearchParams({ check_name: checkName, app_id: appId, filter, per_page: 100 });
+  for (let page = 1; ; ++page) {
+    const { check_runs: runs } = await (await api(endpoint + '?' + query + '&page=' + page)).json();
+    for (const run of runs) {
+      if (run.app?.id === appId && run.name === checkName && run.head_sha === head) yield run;
+    }
+    if (runs.length < 100) return;
+  }
+}
+
 async function latestCheck(api, job, appId) {
-  const query = new URLSearchParams({ check_name: checkName, app_id: appId, filter: 'latest' });
-  const { check_runs: runs } = await (await api(repo + '/commits/' + job.head + '/check-runs?' + query)).json();
-  return runs.filter(run => run.app?.id === appId && run.name === checkName && run.head_sha === job.head)
-    .sort((a, b) => b.id - a.id)[0];
+  let latest;
+  const path = repo + '/commits/' + job.head + '/check-runs';
+  for await (const run of checkRuns(api, path, 'latest', appId, job.head)) {
+    if (!latest || run.id > latest.id) latest = run;
+  }
+  return latest;
+}
+
+export async function queueSuiteReviews(job, appId, api, send = enqueue) {
+  const numbers = new Set();
+  const path = repo + '/check-suites/' + job.suiteId + '/check-runs';
+  // Fork check suites can have an empty pull_requests array. Our check stores its PR number.
+  for await (const run of checkRuns(api, path, 'all', appId, job.head)) {
+    const number = checkPR(run);
+    if (number) numbers.add(number);
+  }
+  for (const number of numbers) await send({ number, head: job.head, rerun: job.rerun });
 }
 
 async function syncFeedback(api, path, job, bot, run) {
@@ -164,7 +186,8 @@ export async function processPullRequest(job, { appId, bot }, api, assess = revi
   const readPR = async () => (await api(path)).json();
   const pr = await readPR();
   if (!current(pr, job)) return;
-  const externalId = 'pr/' + job.number + '/base/' + pr.base.sha;
+  const baseId = 'pr/' + job.number + '/base/' + pr.base.sha;
+  const externalId = job.rerun ? baseId + '/rerun/' + job.rerun : baseId;
 
   async function stillCurrent() {
     const latest = await readPR();
@@ -174,10 +197,18 @@ export async function processPullRequest(job, { appId, bot }, api, assess = revi
   }
 
   let run = await latestCheck(api, job, appId);
-  const sameBase = run?.external_id === externalId;
-  const reusable = sameBase && run.status === 'completed' && ['success', 'failure'].includes(run.conclusion);
+  const sameAttempt = run?.external_id === externalId ||
+    (!job.rerun && run?.external_id?.startsWith(baseId + '/rerun/'));
+  if (job.rerun && run && !sameAttempt) {
+    // A delayed redelivery of an older click must not supersede a newer verdict.
+    const path = repo + '/commits/' + job.head + '/check-runs';
+    for await (const previous of checkRuns(api, path, 'all', appId, job.head)) {
+      if (previous.external_id === externalId) return;
+    }
+  }
+  const reusable = sameAttempt && run.status === 'completed' && ['success', 'failure'].includes(run.conclusion);
   if (!reusable) {
-    if (!sameBase || run.status === 'completed') {
+    if (!sameAttempt || run.status === 'completed') {
       run = await write(api, checks, 'POST', { name: checkName, head_sha: job.head, external_id: externalId, status: 'in_progress' });
     }
     const update = (conclusion, title, summary) => write(api, checks + '/' + run.id, 'PATCH', {
@@ -203,7 +234,7 @@ export async function processPullRequest(job, { appId, bot }, api, assess = revi
   await syncFeedback(api, path, job, bot, run);
   if (run.conclusion !== 'success') return;
   const active = await latestCheck(api, job, appId);
-  if (active?.id !== run.id || active.external_id !== externalId || active.status !== 'completed' || active.conclusion !== 'success') return;
+  if (active?.id !== run.id || active.external_id !== run.external_id || active.status !== 'completed' || active.conclusion !== 'success') return;
   if (!await stillCurrent()) return;
   try {
     const merged = await (await api(path + '/merge', {
@@ -222,6 +253,8 @@ export async function handler(event) {
   for (const record of event.Records) {
     const job = JSON.parse(record.body);
     const { token, ...app } = await credentials();
-    await processPullRequest(job, app, (path, options) => github(path, token, options));
+    const api = (path, options) => github(path, token, options);
+    if (job.suiteId) await queueSuiteReviews(job, app.appId, api);
+    else await processPullRequest(job, app, api);
   }
 }

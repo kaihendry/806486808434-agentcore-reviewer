@@ -44,7 +44,8 @@ class Registration(BaseHTTPRequestHandler):
                 "description": "Review pull requests in kaihendry/example using AWS AgentCore.",
                 "redirect_url": LOCAL + "/callback", "request_oauth_on_install": False,
                 "default_permissions": {"checks": "write", "pull_requests": "write", "contents": "write"},
-                "default_events": [],
+                "hook_attributes": {"url": self.webhook_url, "active": True},
+                "default_events": ["check_run", "check_suite"],
             }
             return self.page(200, '<form method="post" action="https://github.com/settings/apps/new?state='
                 + STATE + '"><input type="hidden" name="manifest" value="'
@@ -86,5 +87,7 @@ if __name__ == "__main__":
         if b"ResourceNotFoundException" not in exc.stderr:
             raise
         aws("secretsmanager", "create-secret", "--name", SECRET)
+    stack = json.loads(aws("cloudformation", "describe-stacks", "--stack-name", "AgentCore-ExampleReviewer-default"))["Stacks"][0]
+    Registration.webhook_url = next(out["OutputValue"] for out in stack["Outputs"] if out["OutputKey"] == "WebhookUrl")
     print(f"Register the app at {LOCAL}/ and select only kaihendry/example when installing.", flush=True)
     HTTPServer(("127.0.0.1", 48731), Registration).serve_forever()

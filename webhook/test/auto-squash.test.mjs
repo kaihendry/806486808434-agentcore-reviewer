@@ -21,7 +21,7 @@ function scenario(decision = 'approve') {
       const sha = url.pathname.split('/')[5];
       assert.equal(url.searchParams.get('app_id'), String(app.appId));
       assert.equal(url.searchParams.get('check_name'), 'AgentCore review');
-      assert.equal(url.searchParams.get('filter'), 'latest');
+      assert.ok(['latest', 'all'].includes(url.searchParams.get('filter')));
       return json({ check_runs: state.checks.filter(run => run.head_sha === sha) });
     }
     if (route === repo + '/check-runs' && options.method === 'POST') {
@@ -180,4 +180,40 @@ test('a changed base requires a fresh assessment even on the same head', async (
   assert.deepEqual(s.checks.map(run => run.conclusion), ['success', 'failure']);
   assert.equal(s.merges.length, 1);
   assert.equal(s.comments.length, 1);
+});
+
+test('each explicit re-run assesses the same commit afresh and redelivery reuses its result', async () => {
+  const s = scenario('hold');
+  await s.run();
+  const first = { ...job, rerun: '62743004-58bb-4376-9373-18a36d599a27' };
+  const second = { ...job, rerun: 'b21f42d7-86ff-40f4-87ad-33e5048b0238' };
+  await s.run(first);
+  await s.run(first);
+  await s.run(second);
+  await s.run(first);
+  await s.run();
+  assert.equal(s.assessments, 3);
+  assert.deepEqual(s.checks.map(run => run.conclusion), ['failure', 'failure', 'failure']);
+  assert.equal(s.comments.length, 1);
+  assert.match(s.comments[0].body, /check_run_id=3/);
+  assert.deepEqual(s.merges, []);
+});
+
+test('a re-run reviews the current base and can squash exactly the reviewed head after a pass', async () => {
+  const s = scenario('hold');
+  await s.run();
+  s.decision = 'approve';
+  s.pr.base.sha = 'c'.repeat(40);
+  await s.run({ ...job, rerun: '62743004-58bb-4376-9373-18a36d599a27' });
+  assert.deepEqual(s.checks.map(run => run.conclusion), ['failure', 'success']);
+  assert.ok(s.checks[1].external_id.includes(s.pr.base.sha));
+  assert.deepEqual(s.merges, [{ merge_method: 'squash', sha: job.head }]);
+});
+
+test('a re-run requested on an old PR head cannot review or merge the new head', async () => {
+  const s = scenario();
+  s.pr.head.sha = 'c'.repeat(40);
+  await s.run({ ...job, rerun: '62743004-58bb-4376-9373-18a36d599a27' });
+  assert.equal(s.assessments, 0);
+  assert.deepEqual(s.merges, []);
 });

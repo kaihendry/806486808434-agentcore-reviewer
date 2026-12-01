@@ -42,15 +42,40 @@ function current(pr, job) {
     pr.head.sha === job.head;
 }
 
-async function previousReview(path, api, marker, bot, head) {
-  let previous;
+async function botReviews(path, api, bot) {
+  const history = [];
   for (let page = 1; ; ++page) {
     const reviews = await (await api(path + '/reviews?per_page=100&page=' + page)).json();
     for (const review of reviews) {
-      if (review.user.login !== bot || review.commit_id !== head || !review.body?.includes(marker)) continue;
-      previous = review;
+      const marker = review.body?.match(/<!-- example-reviewer:([a-f0-9]{40}):[a-f0-9]{40} -->\s*$/);
+      if (review.user?.login === bot && marker && marker[1] === review.commit_id && review.state !== 'PENDING') {
+        history.push(review);
+      }
     }
-    if (reviews.length < 100) return previous;
+    if (reviews.length < 100) return history;
+  }
+}
+
+async function graphql(api, query, variables) {
+  const result = await (await api('/graphql', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ query, variables }) })).json();
+  if (result.errors?.length) throw new Error(result.errors.map(error => error.message).join(', '));
+  return result.data;
+}
+
+async function collapseOlderReviews(api, older) {
+  // Preserve existing moderation and avoid repeated writes on redelivery.
+  for (let start = 0; start < older.length; start += 100) {
+    const ids = older.slice(start, start + 100).map(review => review.node_id);
+    const { nodes } = await graphql(api, `query($ids: [ID!]!) {
+      nodes(ids: $ids) { ... on PullRequestReview { id isMinimized } }
+    }`, { ids });
+    for (const node of nodes) {
+      if (!node || node.isMinimized) continue;
+      await graphql(api, `mutation($id: ID!) {
+        minimizeComment(input: {subjectId: $id, classifier: OUTDATED}) { minimizedComment { isMinimized } }
+      }`, { id: node.id });
+    }
   }
 }
 
@@ -119,8 +144,11 @@ export async function processPullRequest(job, bot, api, assess = reviewDiff) {
   const pr = await readPR();
   if (!current(pr, job)) return;
   const marker = '<!-- example-reviewer:' + job.head + ':' + pr.base.sha + ' -->';
-  let review = await previousReview(path, api, marker, bot, job.head);
+  const history = await botReviews(path, api, bot);
+  let review = history.findLast(item => item.commit_id === job.head && item.body.includes(marker));
   if (review?.state === 'DISMISSED') return;
+  // A branch can return to an earlier SHA. Publish a fresh visible verdict in that case.
+  if (review && review.id !== history.at(-1).id) review = undefined;
 
   async function stillCurrent() {
     const latest = await readPR();
@@ -134,6 +162,16 @@ export async function processPullRequest(job, bot, api, assess = reviewDiff) {
     if (!await stillCurrent()) return;
     review = await publishReview(api, path, job.head, decision, marker, review);
     console.info(JSON.stringify({ number: job.number, head: job.head, state: review.state, review: review.id }));
+  }
+  const older = history.filter(item => item.id < review.id && item.node_id);
+  if (older.length) {
+    if (!await stillCurrent()) return;
+    try {
+      await collapseOlderReviews(api, older);
+    } catch (error) {
+      // Cleanup is cosmetic. A later delivery can retry it independently of the merge.
+      console.warn(JSON.stringify({ number: job.number, cleanupError: error.message }));
+    }
   }
   // On redelivery, resume after a successful review if the merge previously failed.
   if (review.state !== 'APPROVED') return;

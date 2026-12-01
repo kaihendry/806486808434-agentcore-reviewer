@@ -17,13 +17,20 @@ export function checkPR(run) {
 export const rerunOf = run => managed.exec(run.external_id)?.[2];
 
 export function webhookJob(type, event, delivery) {
-  if (type === 'pull_request') {
-    if (!['opened', 'synchronize', 'reopened', 'ready_for_review', 'edited'].includes(event.action)) return;
+  if (type === 'pull_request' || type === 'pull_request_review') {
+    const reviewEvent = type === 'pull_request_review';
+    if (reviewEvent) {
+      if (!['submitted', 'edited', 'dismissed'].includes(event.action) ||
+          !['approved', 'changes_requested', 'dismissed'].includes(event.review?.state?.toLowerCase()) ||
+          event.review.user?.type !== 'User') return;
+    } else if (!['opened', 'synchronize', 'reopened', 'ready_for_review', 'edited'].includes(event.action)) return;
     const pr = event.pull_request;
     if (!pr || pr.draft || pr.state !== 'open' || pr.base?.ref !== 'main') return;
     const { number } = pr, head = pr.head?.sha, base = pr.base.sha;
     if (!positive(number) || !sha.test(head) || !sha.test(base)) throw new Error('Invalid PR job');
-    return { number, head, base };
+    if (!reviewEvent) return { number, head, base };
+    if (!uuid.test(delivery)) throw new Error('Invalid review delivery');
+    return { number, head, reviewEvent: delivery };
   }
   if (!['check_run', 'check_suite'].includes(type) || event.action !== 'rerequested') return;
   const check = event[type];
@@ -37,7 +44,8 @@ export function webhookJob(type, event, delivery) {
 
 export function enqueue(job) {
   const group = job.number ? String(job.number) : 'suite-' + job.suiteId;
-  const dedup = job.rerun ? [group, job.rerun] : [group, job.head, job.base];
+  const delivery = job.rerun || job.reviewEvent;
+  const dedup = delivery ? [group, delivery] : [group, job.head, job.base];
   return sqs.send(new SendMessageCommand({
     QueueUrl: process.env.QUEUE_URL, MessageBody: JSON.stringify(job),
     MessageGroupId: group, MessageDeduplicationId: dedup.join('-'),

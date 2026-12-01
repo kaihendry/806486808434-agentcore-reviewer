@@ -10,13 +10,14 @@ const job = { number: 42, head: 'a'.repeat(40) };
 const click = '62743004-58bb-4376-9373-18a36d599a27';
 
 function scenario(decision = 'approve') {
-  const pr = { state: 'open', draft: false, head: { sha: job.head },
+  const pr = { state: 'open', draft: false, head: { sha: job.head }, user: { id: 1 },
     base: { sha: 'b'.repeat(40), ref: 'main', repo: { id: 1479056322 } } };
   const state = { checks: [], comments: [], merges: [], priors: [], assessments: 0, pr, decision };
   const json = value => ({ json: async () => structuredClone(value) });
   const api = async (route, options = {}) => {
     const data = options.body && JSON.parse(options.body);
     if (route === path) return json(pr);
+    if (route === path + '/reviews?per_page=100&page=1') return json([]);
     if (route.startsWith(repo + '/commits/')) {
       const url = new URL(route, 'https://api.github.com');
       const sha = url.pathname.split('/')[5];

@@ -1,8 +1,8 @@
 # AgentCore reviewer for kaihendry/example
 
-Every change to `main` in `kaihendry/example` goes through an up-to-date pull request. GitHub requires **AgentCore review** from the reviewer app and **Pagination doctest** from GitHub Actions. A passing agent review requests a squash merge of the exact reviewed head. GitHub allows the merge once both checks pass. A new commit runs both checks again. [Branch ruleset](https://github.com/kaihendry/example/rules/28460742)
+Every change to `main` in `kaihendry/example` goes through an up-to-date pull request. GitHub requires **AgentCore review** from the reviewer app and **Pagination doctest** from GitHub Actions. The app can pass its check on a model approval or an explicit, eligible human override of a held review. It requests a squash merge of the exact reviewed head. GitHub allows the merge once both checks pass. A new commit runs both checks again. [Branch ruleset](https://github.com/kaihendry/example/rules/28460742)
 
-The GitHub App sends pull request events and check re-run requests to one Lambda function URL. The receiver verifies the webhook signature and enqueues work on an SQS FIFO queue. The worker verifies the diff against GitHub’s file and line counts and asks Claude Sonnet 5.5 to review it through AgentCore Runtime. GitHub Actions runs the executable pagination examples against the proposed merge. The reviewer runs in AWS account `806486808434`, region `eu-west-1`. [Doctest workflow](https://github.com/kaihendry/example/blob/main/.github/workflows/pagination.yml)
+The GitHub App sends pull request events, submitted or updated reviews, and check re-run requests to one Lambda function URL. The receiver verifies the webhook signature and enqueues work on an SQS FIFO queue. The worker verifies the diff against GitHub’s file and line counts and asks Claude Sonnet 5.5 to review it through AgentCore Runtime. GitHub Actions runs the executable pagination examples against the proposed merge. The reviewer runs in AWS account `806486808434`, region `eu-west-1`. [Doctest workflow](https://github.com/kaihendry/example/blob/main/.github/workflows/pagination.yml)
 
 ## Set up the target repository
 
@@ -41,7 +41,7 @@ The target account and region already had a `CDKToolkit` stack, so the deploymen
 
 1. **Register the review identity once.** Run `python3 setup/register_app.py` and open the loopback URL it prints on the same machine. Click **Register**, choose the `kaihendry` account, and enter the app name. The installed name is `806486808434-agentcore-reviewer`. The callback stores the app ID, slug, and private key in AWS Secrets Manager under `example-reviewer/github-app`.
 2. **Install the app.** On GitHub, choose **Only select repositories → example**. The app requests read/write access to **Checks**, **Contents**, and **Pull requests**, plus read access to metadata. For an existing installation, save **Checks → Read and write** under the app’s **Permissions & events**, then accept the update from the installation’s **Review request**.
-3. **Connect the app webhook.** Run `node setup/connect_app_hook.mjs` with the same AWS profile. It configures the app’s webhook URL and signing secret from the stack. For an existing registration, select **Pull request** under **Permissions & events → Subscribe to events**. If the app has no webhook yet, enable **Active** under **General → Webhook**, enter the stack’s `WebhookUrl`, and save. The script supplies the secret. The Checks write permission also delivers check and suite re-run requests. In **Advanced → Recent deliveries**, an eligible PR event returns HTTP 202 after AWS queues it. When migrating from a repository webhook, verify one such app delivery, then deactivate the old hook. [GitHub webhook events](https://docs.github.com/en/webhooks/webhook-events-and-payloads#pull_request)
+3. **Connect the app webhook.** Run `node setup/connect_app_hook.mjs` with the same AWS profile. It configures the app’s webhook URL and signing secret from the stack. For an existing registration, select **Pull request** and **Pull request review** under **Permissions & events → Subscribe to events**. If the app has no webhook yet, enable **Active** under **General → Webhook**, enter the stack’s `WebhookUrl`, and save. The script supplies the secret. The Checks write permission also delivers check and suite re-run requests. In **Advanced → Recent deliveries**, an eligible PR event returns HTTP 202 after AWS queues it. When migrating from a repository webhook, verify one such app delivery, then deactivate the old hook. [GitHub webhook events](https://docs.github.com/en/webhooks/webhook-events-and-payloads#pull_request)
 4. **Require both checks.** Install the [pagination workflow](https://github.com/kaihendry/example/blob/main/.github/workflows/pagination.yml) in the target repository. Once both checks have run on a PR, run `python3 setup/require_check.py RULESET_ID AGENTCORE_CHECK_RUN_ID`. The script finds the latest completed doctest job, or accepts its check run ID as a third argument. It pins the two checks to their respective apps, requires the latest base branch, and sets the approving review count to zero. This deployment uses ruleset `28460742`.
 
 AWS Secrets Manager stores the webhook signing secret and the app private key. The worker authenticates to GitHub with a short-lived app installation token scoped to the example repository.
@@ -49,6 +49,18 @@ AWS Secrets Manager stores the webhook signing secret and the app private key. T
 The reviewer receives the diff, a bounded PR title and description, and any prior substantive finding for a re-run of that head. It treats these fields as untrusted. A substantive hold fails the required review check. A model call that fails or returns an unusable verdict marks the check as interrupted and retries through SQS. **Re-run** and **Re-run all checks** request a new assessment of the current PR head. Each completed verdict reports its own token usage and estimated cost. The worker updates a single PR comment with the verdict and a link to the check.
 
 Each review includes a short finding, a Mermaid flowchart of the changed path, the Bedrock model ID, and the input and output token counts returned by Bedrock. The estimated USD model cost covers that inference call at regional on-demand list prices. The rates for Claude Sonnet 5.5 in Ireland are $2.20 per million input tokens and $11.00 per million output tokens (AWS Price List, 2026-12-01). Infrastructure and account-specific billing adjustments are separate.
+
+## Override a held review
+
+A human with write access to `kaihendry/example`, other than the PR author, can accept a change the agent has reviewed and held. Inspect the PR’s current commit, open **Files changed → Review changes → Approve**, and start the review body with the command and a reason on the same line. For example, after inspecting a diagram:
+
+```text
+/override-agentcore I inspected the rendered diagram and verified it matches the documented branch rules.
+```
+
+The app checks the reviewer’s current repository access and the commit recorded on their submitted approval. An ordinary approval does not activate the override. The check and the PR comment identify the reviewer and record the reason alongside the agent’s finding. A new commit requires a new decision. If the approval is withdrawn while the PR is still open, the app re-evaluates the check. A successful override can trigger the same automatic squash merge as a model approval.
+
+The ruleset still requires the app’s check, the independent pagination doctest, and an up-to-date branch. A human override grants no ruleset bypass. For a model or service interruption, use the normal retry path.
 
 ## Verify a review
 

@@ -45,7 +45,7 @@ class Registration(BaseHTTPRequestHandler):
                 "redirect_url": LOCAL + "/callback", "request_oauth_on_install": False,
                 "default_permissions": {"checks": "write", "pull_requests": "write", "contents": "write"},
                 "hook_attributes": {"url": self.webhook_url, "active": True},
-                "default_events": ["pull_request", "check_run", "check_suite"],
+                "default_events": ["pull_request", "pull_request_review", "check_run", "check_suite"],
             }
             return self.page(200, '<form method="post" action="https://github.com/settings/apps/new?state='
                 + STATE + '"><input type="hidden" name="manifest" value="'

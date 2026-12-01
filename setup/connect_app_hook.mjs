@@ -13,8 +13,9 @@ const app = JSON.parse(secret('example-reviewer/github-app'));
 const headers = { Authorization: 'Bearer ' + appJwt(app), 'Content-Type': 'application/json', 'User-Agent': 'ExampleReviewer' };
 const registration = await fetch('https://api.github.com/app', { headers, redirect: 'error' });
 if (!registration.ok) throw new Error('Could not read GitHub App registration: HTTP ' + registration.status);
-if (!(await registration.json()).events.includes('pull_request')) {
-  throw new Error('Select Pull request in the GitHub App’s Permissions & events → Subscribe to events, then save.');
+const { events } = await registration.json();
+if (!['pull_request', 'pull_request_review'].every(event => events.includes(event))) {
+  throw new Error('Select Pull request and Pull request review in the GitHub App’s Permissions & events, then save.');
 }
 const result = await fetch('https://api.github.com/app/hook/config', {
   method: 'PATCH', redirect: 'error',

@@ -1,4 +1,5 @@
 import { heldFinding, reviewBody } from './review-format.mjs';
+import { findOverride, holdBodyOf, isOverride, overridable, overrideBody, overrideKey, overrideTitle } from './human-override.mjs';
 import { appJwt, checkName } from './github-app.mjs';
 import { checkPR, enqueue, rerunOf } from './jobs.mjs';
 import { randomUUID } from 'node:crypto';
@@ -140,7 +141,13 @@ export async function queueSuiteReviews(job, appId, api, send = enqueue) {
 
 async function syncFeedback(api, job, bot, run) {
   const commentsPath = repo + '/issues/' + job.number + '/comments';
-  const body = [run.output.summary, '[Check for `' + job.head.slice(0, 7) + '`](' + run.details_url + ')', commentMarker].join('\n\n');
+  const checkUrl = 'https://github.com/kaihendry/example/pull/' + job.number + '/checks?check_run_id=' + run.id;
+  const parts = [run.output.summary];
+  if (overridable(run) && run.conclusion === 'failure') {
+    parts.push('To override this hold, a reviewer with write access other than the PR author can submit an **Approve** review starting with `/override-agentcore <reason>`.');
+  }
+  parts.push('[Check for `' + job.head.slice(0, 7) + '`](' + checkUrl + ')', commentMarker);
+  const body = parts.join('\n\n');
   let previous;
   for (let page = 1; ; ++page) {
     const comments = await (await api(commentsPath + '?per_page=100&page=' + page)).json();
@@ -163,9 +170,37 @@ export async function processPullRequest(job, { appId, bot }, api, assess = revi
   const externalId = 'pr/' + job.number + (job.rerun ? '/rerun/' + job.rerun : '');
   const owned = run => checkPR(run) === job.number;
 
+  // Each grant or withdrawal is a new completed run on the same check, so its history stays visible.
+  async function publish(from, conclusion, title, summary) {
+    const run = await write(api, checks, 'POST', { name: checkName, head_sha: job.head, external_id: from.external_id,
+      status: 'completed', conclusion, output: { title, summary },
+      details_url: 'https://github.com/kaihendry/example/pull/' + job.number + '/checks' });
+    console.info(JSON.stringify({ number: job.number, head: job.head, check: run.id, override: title }));
+    return run;
+  }
+
+  // Only a completed hold, including a policy hold on an opaque diff, can be overridden. Approvals skip the lookup.
+  async function reconcileOverride(run) {
+    if (!overridable(run)) return run;
+    const holdBody = holdBodyOf(run);
+    let approval;
+    try {
+      approval = await findOverride(api, job, pr.user);
+    } catch (error) {
+      // Fail closed: an override that cannot be re-verified stops being green until a retry verifies it.
+      if (isOverride(run)) await syncFeedback(api, job, bot, await publish(run, 'failure', 'Override unverified', holdBody));
+      throw error;
+    }
+    if (approval && overrideKey(run) === approval.key) return run;
+    if (approval) return publish(run, 'success', overrideTitle, overrideBody(approval, job.head, holdBody));
+    return isOverride(run) ? publish(run, 'failure', 'Override withdrawn', holdBody) : run;
+  }
+
   let run = await latestCheck(api, job, appId);
   const sameAttempt = run && owned(run) && (!job.rerun || rerunOf(run) === job.rerun);
   const reusable = sameAttempt && run.status === 'completed' && verdicts.includes(run.conclusion);
+  // A review event only reconciles a completed verdict. Inference stays with PR events and re-runs.
+  if (job.reviewEvent && !reusable) return;
   if (!reusable) {
     let prior;
     if (job.rerun) {
@@ -176,8 +211,8 @@ export async function processPullRequest(job, { appId, bot }, api, assess = revi
         if (!sameAttempt && rerunOf(previous) === job.rerun) return;
         if (previous.status === 'completed' && verdicts.includes(previous.conclusion) && !(decided?.id > previous.id)) decided = previous;
       }
-      // A re-run weighs the latest substantive hold on this head instead of rolling the dice afresh.
-      if (decided?.conclusion === 'failure') prior = heldFinding(decided.output?.summary);
+      // A re-run weighs the latest substantive hold on this head, even one a human overrode.
+      if (decided) prior = heldFinding(holdBodyOf(decided));
     }
     if (!sameAttempt || run.status === 'completed') {
       run = await write(api, checks, 'POST', { name: checkName, head_sha: job.head, external_id: externalId, status: 'in_progress' });
@@ -202,11 +237,20 @@ export async function processPullRequest(job, { appId, bot }, api, assess = revi
     console.info(JSON.stringify({ number: job.number, head: job.head, check: run.id, conclusion: run.conclusion }));
   }
   if (!await stillCurrent()) return;
+  run = await reconcileOverride(run);
   await syncFeedback(api, job, bot, run);
   if (run.conclusion !== 'success') return;
   const active = await latestCheck(api, job, appId);
   if (active?.id !== run.id || active.external_id !== run.external_id || active.status !== 'completed' || active.conclusion !== 'success') return;
   if (!await stillCurrent()) return;
+  // Re-verify an override at the last moment. A change since reconciling is published before any squash.
+  const verified = await reconcileOverride(run);
+  if (verified !== run) {
+    run = verified;
+    await syncFeedback(api, job, bot, run);
+    if (run.conclusion !== 'success') return;
+  }
+  if (isOverride(run) && !await stillCurrent()) return;
   try {
     const merged = await (await api(path + '/merge', {
       method: 'PUT', body: JSON.stringify({ merge_method: 'squash', sha: job.head }),

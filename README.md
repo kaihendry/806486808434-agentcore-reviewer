@@ -6,6 +6,10 @@ GitHub sends a signed repository webhook to a Lambda function URL. The receiver 
 
 ## Set up the target repository
 
+In the example repository, open **Settings → Rules → Rulesets** and select **Require a PR and AgentCore review on main** to see the rules GitHub enforces before merging.
+
+![GitHub’s Rulesets page lists the active AgentCore ruleset with four rules targeting one branch.](docs/images/github-rulesets.png)
+
 1. The example repository started empty. Its first commit created `main` with `.github/CODEOWNERS` containing `* @kaihendry`. This gave subsequent PRs a base branch. [Initial commit](https://github.com/kaihendry/example/commit/fca40ad6ee19235e3f4d9b55adbf2fb0d4c7e223)
 2. In **Settings → Rules → Rulesets**, create an active branch ruleset targeting `main`. Leave the bypass list empty, require a PR with one approving review, dismiss stale approvals when the diff changes, block force pushes, and restrict deletion.
 3. The original approval-based deployment cleared **Require review from Code Owners** so the app could approve. Its code is tagged `approval-based-checkpoint`. During migration, keep the one-approval rule until the worker publishes its first check. Then apply the status-check rule under **Connect GitHub** below.

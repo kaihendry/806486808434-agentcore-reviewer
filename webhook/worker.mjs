@@ -14,7 +14,11 @@ async function github(path, token, options = {}) {
   const response = await fetch('https://api.github.com' + path, {
     ...options, headers, redirect: 'error', signal: AbortSignal.timeout(20000),
   });
-  if (!response.ok) throw new Error('GitHub ' + response.status + ' for ' + path.split('?')[0]);
+  if (!response.ok) {
+    const error = new Error('GitHub ' + response.status + ' for ' + path.split('?')[0]);
+    error.status = response.status;
+    throw error;
+  }
   return response;
 }
 
@@ -38,13 +42,12 @@ function current(pr, job) {
     pr.head.sha === job.head;
 }
 
-async function previousReview(path, token, marker, bot) {
+async function previousReview(path, api, marker, bot, head) {
   let previous;
   for (let page = 1; ; ++page) {
-    const reviews = await (await github(path + '/reviews?per_page=100&page=' + page, token)).json();
+    const reviews = await (await api(path + '/reviews?per_page=100&page=' + page)).json();
     for (const review of reviews) {
-      if (review.user.login !== bot || !review.body.includes(marker)) continue;
-      if (review.body.includes(formatMarker)) return review;
+      if (review.user.login !== bot || review.commit_id !== head || !review.body?.includes(marker)) continue;
       previous = review;
     }
     if (reviews.length < 100) return previous;
@@ -64,15 +67,15 @@ export function completeDiff(diff, pr) {
   return files > 0 && files === pr.changed_files && added === pr.additions && removed === pr.deletions;
 }
 
-async function reviewDiff(path, token, pr) {
+async function reviewDiff(path, api, pr) {
   const hold = { decision: 'hold', summary: 'The complete diff could not be inspected.',
     model: null, flow: ['Pull request diff', 'Incomplete or oversized diff', 'Human review'] };
   if (pr.changed_files > 150 || pr.additions + pr.deletions > 3000) return hold;
   let result;
   try {
-    result = await github(path, token, { headers: { Accept: 'application/vnd.github.diff' } });
+    result = await api(path, { headers: { Accept: 'application/vnd.github.diff' } });
   } catch (error) {
-    if (/GitHub (406|422) /.test(error.message)) return hold;
+    if ([406, 422].includes(error.status)) return hold;
     throw error;
   }
   let bytes = 0;
@@ -96,36 +99,64 @@ async function reviewDiff(path, token, pr) {
   return decision;
 }
 
+async function publishReview(api, path, head, review, marker, previous) {
+  const approved = review.decision === 'approve';
+  const body = reviewBody(review, marker);
+  const reviewsPath = path + '/reviews';
+  if (previous && previous.state === (approved ? 'APPROVED' : 'COMMENTED')) {
+    // A redelivery can refresh the old format in place on the same head and base.
+    return (await api(reviewsPath + '/' + previous.id, { method: 'PUT', body: JSON.stringify({ body }) })).json();
+  }
+  let event = approved ? 'APPROVE' : 'COMMENT';
+  if (!approved && previous?.state === 'APPROVED') event = 'REQUEST_CHANGES';
+  return (await api(reviewsPath, { method: 'POST', body: JSON.stringify({ event, commit_id: head, body }) })).json();
+}
+
+export async function processPullRequest(job, bot, api, assess = reviewDiff) {
+  if (!Number.isSafeInteger(job.number) || job.number < 1) throw new Error('Invalid PR number');
+  const path = repo + '/pulls/' + job.number;
+  const readPR = async () => (await api(path)).json();
+  const pr = await readPR();
+  if (!current(pr, job)) return;
+  const marker = '<!-- example-reviewer:' + job.head + ':' + pr.base.sha + ' -->';
+  let review = await previousReview(path, api, marker, bot, job.head);
+  if (review?.state === 'DISMISSED') return;
+
+  async function stillCurrent() {
+    const latest = await readPR();
+    if (!current(latest, job)) return false;
+    if (latest.base.sha !== pr.base.sha) throw new Error('Base moved. Retry on the current base.');
+    return true;
+  }
+
+  if (!review?.body?.includes(formatMarker)) {
+    const decision = await assess(path, api, pr);
+    if (!await stillCurrent()) return;
+    review = await publishReview(api, path, job.head, decision, marker, review);
+    console.info(JSON.stringify({ number: job.number, head: job.head, state: review.state, review: review.id }));
+  }
+  // On redelivery, resume after a successful review if the merge previously failed.
+  if (review.state !== 'APPROVED') return;
+  const active = await (await api(path + '/reviews/' + review.id)).json();
+  if (active.state !== 'APPROVED' || active.user.login !== bot || active.commit_id !== job.head) return;
+  if (!await stillCurrent()) return;
+  try {
+    const merged = await (await api(path + '/merge', {
+      method: 'PUT', body: JSON.stringify({ merge_method: 'squash', sha: job.head }),
+    })).json();
+    if (!merged.merged) throw new Error('GitHub did not confirm the squash merge');
+    console.info(JSON.stringify({ number: job.number, head: job.head, squashCommit: merged.sha }));
+  } catch (error) {
+    // A new push or a concurrent close/merge makes this job obsolete.
+    if ([405, 409].includes(error.status) && !await stillCurrent()) return;
+    throw error;
+  }
+}
+
 export async function handler(event) {
   for (const record of event.Records) {
     const job = JSON.parse(record.body);
-    if (!Number.isSafeInteger(job.number) || job.number < 1) throw new Error('Invalid PR number');
-    const path = repo + '/pulls/' + job.number;
     const { token, bot } = await credentials();
-    const readPR = async () => (await github(path, token)).json();
-    const pr = await readPR();
-    if (!current(pr, job)) continue;
-    const marker = '<!-- example-reviewer:' + job.head + ':' + pr.base.sha + ' -->';
-    const previous = await previousReview(path, token, marker, bot);
-    if (previous?.body.includes(formatMarker) || previous?.state === 'DISMISSED') continue;
-    const review = await reviewDiff(path, token, pr);
-    const latest = await readPR();
-    if (!current(latest, job)) continue;
-    if (latest.base.sha !== pr.base.sha) throw new Error('Base moved during review. Retry on the current base.');
-    const approved = review.decision === 'approve';
-    const body = reviewBody(review, marker);
-    const reviewsPath = path + '/reviews';
-    let result;
-    if (previous && previous.state === (approved ? 'APPROVED' : 'COMMENTED')) {
-      // A redelivery can refresh the old format in place on the same head and base.
-      result = await github(reviewsPath + '/' + previous.id, token, { method: 'PUT', body: JSON.stringify({ body }) });
-    } else {
-      let event = approved ? 'APPROVE' : 'COMMENT';
-      if (!approved && previous?.state === 'APPROVED') event = 'REQUEST_CHANGES';
-      result = await github(reviewsPath, token, { method: 'POST',
-        body: JSON.stringify({ event, commit_id: job.head, body }) });
-    }
-    const posted = await result.json();
-    console.info(JSON.stringify({ number: job.number, head: job.head, state: posted.state, review: posted.id }));
+    await processPullRequest(job, bot, (path, options) => github(path, token, options));
   }
 }

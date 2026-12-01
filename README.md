@@ -1,6 +1,6 @@
 # AgentCore reviewer for kaihendry/example
 
-Open a pull request against `main` in `kaihendry/example` to request a review. The GitHub App `806486808434-agentcore-reviewer[bot]` posts an approval on the reviewed commit or comments with its reason for withholding approval. A collaborator merges the PR. The bot’s approval alone satisfied the rule on PR #1. [Verified review](https://github.com/kaihendry/example/pull/1#pullrequestreview-6129110048)
+Open a pull request against `main` in `kaihendry/example` to request a review. The GitHub App `806486808434-agentcore-reviewer[bot]` posts an approval on the reviewed commit or comments with its reason for withholding approval. On approval, the worker asks GitHub to squash-merge the exact reviewed head into `main`. A withheld review leaves the PR open for a fix or human review. A new head triggers a fresh review. The bot’s approval alone satisfied the rule on PR #1. [Verified review](https://github.com/kaihendry/example/pull/1#pullrequestreview-6129110048)
 
 GitHub sends a signed repository webhook to a Lambda function URL. The receiver verifies the signature and puts the PR number and commit SHAs on an SQS FIFO queue. A worker fetches the diff from GitHub, checks it against GitHub’s file and line counts, and sends it to Claude Sonnet 5.5 on Bedrock through AgentCore Runtime. Before posting, the worker checks the PR’s head and base again. The service runs in AWS account `806486808434`, region `eu-west-1`.
 
@@ -52,6 +52,6 @@ gh pr view 1 --repo kaihendry/example \
   --jq '{head: .headRefOid, reviewDecision, mergeStateStatus, reviews: [.reviews[] | {by: .author.login, state, commit: .commit.oid}]}'
 ```
 
-On 2026-12-01, GitHub recorded the bot’s `APPROVED` review on head `9eb70f9` and reported `mergeStateStatus: CLEAN`. In a separate runtime test, the model withheld approval when a change made an addition function always return zero.
+On 2026-12-01, GitHub recorded the bot’s `APPROVED` review on head `9eb70f9` and reported `mergeStateStatus: CLEAN`. PR #2 exercised both merge outcomes. Its first revision returned a duplicate cursor value and stayed open after the bot withheld approval. The fix passed the doctest, received approval, and landed on main as one squash commit. [Test PR](https://github.com/kaihendry/example/pull/2) · [Squash commit](https://github.com/kaihendry/example/commit/96f4beb83a48635d49230ccbacb13af877eca333)
 
-For a queued delivery with no review, inspect the worker log in CloudWatch. The stack outputs include `WorkerName` and `DeadLetterQueueUrl`. Failed jobs retry and then move to the dead-letter queue. After correcting a failure, GitHub’s **Redeliver** action can queue the PR event again.
+For a queued delivery with no review, inspect the worker log in CloudWatch. The stack outputs include `WorkerName` and `DeadLetterQueueUrl`. If GitHub blocks a merge, the job retries through SQS. A retry reuses an active bot approval for the same head and base. Failed jobs eventually move to the dead-letter queue. After correcting a failure, GitHub’s **Redeliver** action can queue the PR event again.

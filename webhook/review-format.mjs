@@ -41,6 +41,13 @@ function metering({ model, usage }) {
   return '`' + id + '` · ' + tokens + ' tokens' + cache + ' · ' + price;
 }
 
+// Recover the plain finding from a published hold so a re-run can weigh it. Holds without a model call have none.
+export function heldFinding(body) {
+  if (typeof body !== 'string' || /^Model skipped · /m.test(body)) return;
+  return /^\*\*Approval withheld\.\*\* (.+)/.exec(body)?.[1].replace(/\\(.)/gu, '$1').replaceAll('​', '')
+    .replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&');
+}
+
 export function reviewBody(review) {
   const title = review.decision === 'approve' ? 'Approved' : 'Approval withheld';
   return ['**' + title + '.** ' + summaryText(review.summary), flowDiagram(review.flow, review.decision),

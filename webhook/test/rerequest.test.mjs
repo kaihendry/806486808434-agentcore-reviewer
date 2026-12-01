@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { webhookJob } from '../jobs.mjs';
+import { checkPR, rerunOf, webhookJob } from '../jobs.mjs';
 import { queueSuiteReviews } from '../worker.mjs';
 
 const head = 'a'.repeat(40);
@@ -14,6 +14,23 @@ test('accepts single-check and suite re-runs, including fork checks without PR r
   assert.deepEqual(webhookJob('check_run', event, delivery), { number: 3, head, rerun: delivery });
   assert.deepEqual(webhookJob('check_suite', event, delivery), { suiteId: 741, head, rerun: delivery });
   assert.throws(() => webhookJob('check_run', event, ''), /Invalid re-run/);
+});
+
+test('reads head-only and legacy base-pinned check IDs, with and without a re-run', () => {
+  for (const [id, number, rerun] of [
+    ['pr/3', 3, undefined],
+    ['pr/3/rerun/' + delivery, 3, delivery],
+    ['pr/3/base/' + base, 3, undefined],
+    ['pr/3/base/' + base + '/rerun/' + delivery, 3, delivery],
+    ['pr/3/head/' + head, undefined, undefined],
+    ['pr/0', undefined, undefined],
+  ]) {
+    const run = { ...check, external_id: id };
+    assert.equal(checkPR(run), number, id);
+    assert.equal(rerunOf(run), number && rerun, id);
+  }
+  assert.deepEqual(webhookJob('check_run', { action: 'rerequested', check_run: { ...check, external_id: 'pr/3' } }, delivery),
+    { number: 3, head, rerun: delivery });
 });
 
 test('ignores unrelated apps, check names, external IDs and check lifecycle notifications', () => {

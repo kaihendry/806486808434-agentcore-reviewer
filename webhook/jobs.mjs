@@ -6,12 +6,15 @@ const appId = 6006477;
 const sha = /^[0-9a-f]{40}$/;
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const positive = n => Number.isSafeInteger(n) && n > 0;
+// Checks are keyed pr/N or pr/N/rerun/UUID. Runs created before head-only caching also carry /base/SHA.
+const managed = /^pr\/([1-9]\d*)(?:\/base\/[a-f0-9]{40})?(?:\/rerun\/([a-f0-9-]{36}))?$/i;
 
 export function checkPR(run) {
-  const match = /^pr\/([1-9]\d*)\/base\/[a-f0-9]{40}(?:\/rerun\/[a-f0-9-]{36})?$/i.exec(run.external_id);
-  const number = Number(match?.[1]);
+  const number = Number(managed.exec(run.external_id)?.[1]);
   if (run.name === checkName && positive(number)) return number;
 }
+
+export const rerunOf = run => managed.exec(run.external_id)?.[2];
 
 export function webhookJob(type, event, delivery) {
   if (type === 'pull_request') {

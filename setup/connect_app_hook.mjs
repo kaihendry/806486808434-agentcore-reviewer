@@ -10,9 +10,15 @@ const stack = aws('cloudformation', 'describe-stacks', '--stack-name', 'AgentCor
 const outputs = Object.fromEntries(stack.Outputs.map(({ OutputKey, OutputValue }) => [OutputKey, OutputValue]));
 const secret = id => aws('secretsmanager', 'get-secret-value', '--secret-id', id).SecretString;
 const app = JSON.parse(secret('example-reviewer/github-app'));
+const headers = { Authorization: 'Bearer ' + appJwt(app), 'Content-Type': 'application/json', 'User-Agent': 'ExampleReviewer' };
+const registration = await fetch('https://api.github.com/app', { headers, redirect: 'error' });
+if (!registration.ok) throw new Error('Could not read GitHub App registration: HTTP ' + registration.status);
+if (!(await registration.json()).events.includes('pull_request')) {
+  throw new Error('Select Pull request in the GitHub App’s Permissions & events → Subscribe to events, then save.');
+}
 const result = await fetch('https://api.github.com/app/hook/config', {
   method: 'PATCH', redirect: 'error',
-  headers: { Authorization: 'Bearer ' + appJwt(app), 'Content-Type': 'application/json', 'User-Agent': 'ExampleReviewer' },
+  headers,
   body: JSON.stringify({ url: outputs.WebhookUrl, content_type: 'json', insecure_ssl: '0', secret: secret(outputs.WebhookSecretArn) }),
 });
 if (!result.ok) {

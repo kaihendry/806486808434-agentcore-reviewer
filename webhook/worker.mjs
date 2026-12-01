@@ -1,6 +1,6 @@
-import { reviewBody } from './review-format.mjs';
+import { heldFinding, reviewBody } from './review-format.mjs';
 import { appJwt, checkName } from './github-app.mjs';
-import { checkPR, enqueue } from './jobs.mjs';
+import { checkPR, enqueue, rerunOf } from './jobs.mjs';
 import { randomUUID } from 'node:crypto';
 import { BedrockAgentCoreClient, InvokeAgentRuntimeCommand } from '@aws-sdk/client-bedrock-agentcore';
 import { GetSecretValueCommand, SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
@@ -10,6 +10,7 @@ const runtime = new BedrockAgentCoreClient({ maxAttempts: 1 });
 const repo = '/repos/kaihendry/example';
 const maxBytes = 96000;
 const commentMarker = '<!-- example-reviewer:check-summary -->';
+const verdicts = ['success', 'failure'];
 
 async function github(path, token, options = {}) {
   const headers = { Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json',
@@ -42,43 +43,6 @@ function current(pr, job) {
     pr.head.sha === job.head;
 }
 
-async function botReviews(path, api, bot) {
-  const history = [];
-  for (let page = 1; ; ++page) {
-    const reviews = await (await api(path + '/reviews?per_page=100&page=' + page)).json();
-    for (const review of reviews) {
-      const marker = review.body?.match(/<!-- example-reviewer:([a-f0-9]{40}):[a-f0-9]{40} -->\s*$/);
-      if (review.user?.login === bot && marker && marker[1] === review.commit_id && review.state !== 'PENDING') {
-        history.push(review);
-      }
-    }
-    if (reviews.length < 100) return history;
-  }
-}
-
-async function graphql(api, query, variables) {
-  const result = await (await api('/graphql', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ query, variables }) })).json();
-  if (result.errors?.length) throw new Error(result.errors.map(error => error.message).join(', '));
-  return result.data;
-}
-
-async function collapseOlderReviews(api, older) {
-  // Preserve existing moderation and avoid repeated writes on redelivery.
-  for (let start = 0; start < older.length; start += 100) {
-    const ids = older.slice(start, start + 100).map(review => review.node_id);
-    const { nodes } = await graphql(api, `query($ids: [ID!]!) {
-      nodes(ids: $ids) { ... on PullRequestReview { id isMinimized } }
-    }`, { ids });
-    for (const node of nodes) {
-      if (!node || node.isMinimized) continue;
-      await graphql(api, `mutation($id: ID!) {
-        minimizeComment(input: {subjectId: $id, classifier: OUTDATED}) { minimizedComment { isMinimized } }
-      }`, { id: node.id });
-    }
-  }
-}
-
 // Count changes inside hunks so file headers and lines beginning with +++ or --- are unambiguous.
 export function completeDiff(diff, pr) {
   let files = 0, added = 0, removed = 0, inHunk = false;
@@ -92,7 +56,26 @@ export function completeDiff(diff, pr) {
   return files > 0 && files === pr.changed_files && added === pr.additions && removed === pr.deletions;
 }
 
-async function reviewDiff(path, api, pr) {
+// The author's title and description are untrusted context. Bound them before they reach the model.
+export function reviewPayload(diff, pr, prior) {
+  const bounded = (text, limit) => Array.from(typeof text === 'string' ? text : '').slice(0, limit).join('');
+  return { diff, title: bounded(pr.title, 256), description: bounded(pr.body, 4000), ...(prior && { prior }) };
+}
+
+// Unusable model output interrupts the review so SQS retries it. Only a well-formed verdict can hold.
+export function parseVerdict(text) {
+  const reply = JSON.parse(text);
+  if (reply?.error) throw new Error('Reviewer output unusable: ' + String(reply.error).slice(0, 80));
+  const ran = typeof reply?.model === 'string' && reply.usage;
+  const skipped = reply?.model === null && reply.decision === 'hold';
+  if (!['approve', 'hold'].includes(reply?.decision) || typeof reply.summary !== 'string' || !reply.summary.trim()
+      || !(ran || skipped)) {
+    throw new Error('Invalid reviewer response');
+  }
+  return reply;
+}
+
+async function reviewDiff(path, api, pr, prior) {
   const hold = { decision: 'hold', summary: 'The complete diff could not be inspected.',
     model: null, flow: ['Pull request diff', 'Incomplete or oversized diff', 'Human review'] };
   if (pr.changed_files > 150 || pr.additions + pr.deletions > 3000) return hold;
@@ -113,20 +96,17 @@ async function reviewDiff(path, api, pr) {
   const diff = Buffer.concat(chunks).toString('utf8');
   if (!completeDiff(diff, pr)) return hold;
   const response = await runtime.send(new InvokeAgentRuntimeCommand({
-    agentRuntimeArn: process.env.RUNTIME_ARN, runtimeSessionId: randomUUID(),
-    contentType: 'application/json', accept: 'application/json', payload: Buffer.from(JSON.stringify({ diff })),
+    agentRuntimeArn: process.env.RUNTIME_ARN, runtimeSessionId: randomUUID(), contentType: 'application/json',
+    accept: 'application/json', payload: Buffer.from(JSON.stringify(reviewPayload(diff, pr, prior))),
   }), { abortSignal: AbortSignal.timeout(70000) });
-  const decision = JSON.parse(await response.response.transformToString());
-  if (!['approve', 'hold'].includes(decision.decision) || typeof decision.summary !== 'string' || !decision.summary.trim()
-      || typeof decision.model !== 'string' || !decision.usage) {
-    throw new Error('Invalid reviewer response');
-  }
-  return decision;
+  return parseVerdict(await response.response.transformToString());
 }
 
 function write(api, path, method, data) {
   return api(path, { method, body: JSON.stringify(data) }).then(response => response.json());
 }
+
+const headRuns = head => repo + '/commits/' + head + '/check-runs';
 
 async function* checkRuns(api, endpoint, filter, appId, head) {
   const query = new URLSearchParams({ check_name: checkName, app_id: appId, filter, per_page: 100 });
@@ -141,8 +121,7 @@ async function* checkRuns(api, endpoint, filter, appId, head) {
 
 async function latestCheck(api, job, appId) {
   let latest;
-  const path = repo + '/commits/' + job.head + '/check-runs';
-  for await (const run of checkRuns(api, path, 'latest', appId, job.head)) {
+  for await (const run of checkRuns(api, headRuns(job.head), 'latest', appId, job.head)) {
     if (!latest || run.id > latest.id) latest = run;
   }
   return latest;
@@ -159,7 +138,7 @@ export async function queueSuiteReviews(job, appId, api, send = enqueue) {
   for (const number of numbers) await send({ number, head: job.head, rerun: job.rerun });
 }
 
-async function syncFeedback(api, path, job, bot, run) {
+async function syncFeedback(api, job, bot, run) {
   const commentsPath = repo + '/issues/' + job.number + '/comments';
   const body = [run.output.summary, '[Check for `' + job.head.slice(0, 7) + '`](' + run.details_url + ')', commentMarker].join('\n\n');
   let previous;
@@ -170,13 +149,6 @@ async function syncFeedback(api, path, job, bot, run) {
   }
   if (!previous) await write(api, commentsPath, 'POST', { body });
   else if (previous.body !== body) await write(api, repo + '/issues/comments/' + previous.id, 'PATCH', { body });
-
-  // Collapse legacy submitted reviews only after the replacement feedback is visible.
-  try {
-    await collapseOlderReviews(api, await botReviews(path, api, bot));
-  } catch (error) {
-    console.warn(JSON.stringify({ number: job.number, cleanupError: error.message }));
-  }
 }
 
 export async function processPullRequest(job, { appId, bot }, api, assess = reviewDiff) {
@@ -184,30 +156,29 @@ export async function processPullRequest(job, { appId, bot }, api, assess = revi
   const path = repo + '/pulls/' + job.number;
   const checks = repo + '/check-runs';
   const readPR = async () => (await api(path)).json();
+  const stillCurrent = async () => current(await readPR(), job);
   const pr = await readPR();
   if (!current(pr, job)) return;
-  const baseId = 'pr/' + job.number + '/base/' + pr.base.sha;
-  const externalId = job.rerun ? baseId + '/rerun/' + job.rerun : baseId;
-
-  async function stillCurrent() {
-    const latest = await readPR();
-    if (!current(latest, job)) return false;
-    if (latest.base.sha !== pr.base.sha) throw new Error('Base moved. Retry on the current base.');
-    return true;
-  }
+  // A verdict covers this PR's head. Strict branch protection makes an update to main produce a new head.
+  const externalId = 'pr/' + job.number + (job.rerun ? '/rerun/' + job.rerun : '');
+  const owned = run => checkPR(run) === job.number;
 
   let run = await latestCheck(api, job, appId);
-  const sameAttempt = run?.external_id === externalId ||
-    (!job.rerun && run?.external_id?.startsWith(baseId + '/rerun/'));
-  if (job.rerun && run && !sameAttempt) {
-    // A delayed redelivery of an older click must not supersede a newer verdict.
-    const path = repo + '/commits/' + job.head + '/check-runs';
-    for await (const previous of checkRuns(api, path, 'all', appId, job.head)) {
-      if (previous.external_id === externalId) return;
-    }
-  }
-  const reusable = sameAttempt && run.status === 'completed' && ['success', 'failure'].includes(run.conclusion);
+  const sameAttempt = run && owned(run) && (!job.rerun || rerunOf(run) === job.rerun);
+  const reusable = sameAttempt && run.status === 'completed' && verdicts.includes(run.conclusion);
   if (!reusable) {
+    let prior;
+    if (job.rerun) {
+      let decided;
+      for await (const previous of checkRuns(api, headRuns(job.head), 'all', appId, job.head)) {
+        if (!owned(previous)) continue;
+        // A delayed redelivery of an older click must not supersede a newer verdict.
+        if (!sameAttempt && rerunOf(previous) === job.rerun) return;
+        if (previous.status === 'completed' && verdicts.includes(previous.conclusion) && !(decided?.id > previous.id)) decided = previous;
+      }
+      // A re-run weighs the latest substantive hold on this head instead of rolling the dice afresh.
+      if (decided?.conclusion === 'failure') prior = heldFinding(decided.output?.summary);
+    }
     if (!sameAttempt || run.status === 'completed') {
       run = await write(api, checks, 'POST', { name: checkName, head_sha: job.head, external_id: externalId, status: 'in_progress' });
     }
@@ -217,7 +188,7 @@ export async function processPullRequest(job, { appId, bot }, api, assess = revi
     });
     let verdict;
     try {
-      verdict = await assess(path, api, pr);
+      verdict = await assess(path, api, pr, prior);
       if (!await stillCurrent()) {
         await update('cancelled', 'Review superseded', 'The pull request changed while the review was running.');
         return;
@@ -231,7 +202,7 @@ export async function processPullRequest(job, { appId, bot }, api, assess = revi
     console.info(JSON.stringify({ number: job.number, head: job.head, check: run.id, conclusion: run.conclusion }));
   }
   if (!await stillCurrent()) return;
-  await syncFeedback(api, path, job, bot, run);
+  await syncFeedback(api, job, bot, run);
   if (run.conclusion !== 'success') return;
   const active = await latestCheck(api, job, appId);
   if (active?.id !== run.id || active.external_id !== run.external_id || active.status !== 'completed' || active.conclusion !== 'success') return;
@@ -243,8 +214,16 @@ export async function processPullRequest(job, { appId, bot }, api, assess = revi
     if (!merged.merged) throw new Error('GitHub did not confirm the squash merge');
     console.info(JSON.stringify({ number: job.number, head: job.head, squashCommit: merged.sha }));
   } catch (error) {
-    // A new push or a concurrent close/merge makes this job obsolete.
-    if ([405, 409].includes(error.status) && !await stillCurrent()) return;
+    if (![405, 409].includes(error.status)) throw error;
+    const latest = await readPR();
+    // A new push, retarget, close or concurrent merge makes this job obsolete.
+    if (!current(latest, job)) return;
+    // Strict protection refuses a head behind main. Updating the branch makes a new head with its own review.
+    if (latest.mergeable_state === 'behind') {
+      console.info(JSON.stringify({ number: job.number, head: job.head, awaitingUpdate: 'behind' }));
+      return;
+    }
+    // Pending required checks and transient states retry through SQS, reusing the cached verdict.
     throw error;
   }
 }

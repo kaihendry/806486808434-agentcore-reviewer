@@ -7,11 +7,12 @@ const path = repo + '/pulls/42';
 const commentsPath = repo + '/issues/42/comments';
 const app = { bot: 'example-reviewer[bot]', appId: 123 };
 const job = { number: 42, head: 'a'.repeat(40) };
+const click = '62743004-58bb-4376-9373-18a36d599a27';
 
 function scenario(decision = 'approve') {
   const pr = { state: 'open', draft: false, head: { sha: job.head },
     base: { sha: 'b'.repeat(40), ref: 'main', repo: { id: 1479056322 } } };
-  const state = { checks: [], comments: [], reviews: [], minimized: [], merges: [], assessments: 0, pr, decision };
+  const state = { checks: [], comments: [], merges: [], priors: [], assessments: 0, pr, decision };
   const json = value => ({ json: async () => structuredClone(value) });
   const api = async (route, options = {}) => {
     const data = options.body && JSON.parse(options.body);
@@ -34,7 +35,10 @@ function scenario(decision = 'approve') {
       const run = state.checks.find(item => item.id === Number(route.split('/').at(-1)));
       return json(Object.assign(run, data));
     }
-    if (route === commentsPath + '?per_page=100&page=1') return json(state.comments);
+    if (route === commentsPath + '?per_page=100&page=1') {
+      state.beforeMerge?.();
+      return json(state.comments);
+    }
     if (route === commentsPath && options.method === 'POST') {
       const comment = { ...data, id: state.comments.length + 1, user: { login: app.bot } };
       state.comments.push(comment);
@@ -44,33 +48,33 @@ function scenario(decision = 'approve') {
       const comment = state.comments.find(item => item.id === Number(route.split('/').at(-1)));
       return json(Object.assign(comment, data));
     }
-    if (route === path + '/reviews?per_page=100&page=1') {
-      state.beforeMerge?.();
-      return json(state.reviews);
-    }
-    if (route === '/graphql') {
-      const { query, variables } = data;
-      if (variables.ids) return json({ data: { nodes: variables.ids.map(id => ({ id, isMinimized: state.minimized.includes(id) })) } });
-      assert.match(query, /classifier: OUTDATED/);
-      state.minimized.push(variables.id);
-      return json({ data: {} });
-    }
     if (route === path + '/merge' && options.method === 'PUT') {
       state.merges.push(data);
       state.atMerge?.();
       if (data.sha !== pr.head.sha) throw Object.assign(new Error('Head changed'), { status: 409 });
-      if (state.blocked) throw Object.assign(new Error('Merge blocked'), { status: 405 });
+      if (state.refuse) {
+        pr.mergeable_state = state.refuse;
+        throw Object.assign(new Error('Merge blocked'), { status: 405 });
+      }
       pr.state = 'closed';
       return json({ merged: true, sha: 'f'.repeat(40) });
     }
     assert.fail(route);
   };
-  state.run = (event = job) => processPullRequest(event, app, api, async () => {
+  state.run = (event = job) => processPullRequest(event, app, api, async (route, client, current, prior) => {
     ++state.assessments;
+    state.priors.push(prior);
     state.duringReview?.();
-    return { decision: state.decision, summary: 'Sample verdict.', model: null };
+    return { decision: state.decision, summary: 'Sample verdict.', model: 'eu.anthropic.claude-sonnet-5-5',
+      usage: { inputTokens: 10, outputTokens: 5 } };
   });
   return state;
+}
+
+function legacyRun(id, externalId, conclusion) {
+  return { id, app: { id: app.appId }, name: 'AgentCore review', head_sha: job.head, external_id: externalId,
+    status: 'completed', conclusion, details_url: 'https://github.com/kaihendry/example/pull/42/checks?check_run_id=' + id,
+    output: { summary: '**Approved.** Legacy verdict\\.' } };
 }
 
 test('a held review fails the check once, keeps the PR open and publishes one visible diagram', async () => {
@@ -86,17 +90,33 @@ test('a held review fails the check once, keeps the PR open and publishes one vi
   assert.deepEqual(s.merges, []);
 });
 
-test('resumes a blocked squash without reviewing twice and ignores a merged PR', async () => {
+test('a pending required check retries the squash through SQS without reviewing twice', async () => {
   const s = scenario();
-  s.blocked = true;
-  await assert.rejects(s.run(), /Merge blocked/);
-  assert.equal(s.pr.state, 'open');
-  s.blocked = false;
+  for (const state of ['blocked', 'unknown', 'dirty']) {
+    s.refuse = state;
+    await assert.rejects(s.run(), /Merge blocked/);
+    assert.equal(s.pr.state, 'open');
+  }
+  delete s.refuse;
   await s.run();
   await s.run();
   assert.equal(s.assessments, 1);
   assert.deepEqual(s.checks.map(run => run.conclusion), ['success']);
-  assert.deepEqual(s.merges, Array(2).fill({ merge_method: 'squash', sha: job.head }));
+  assert.deepEqual(s.merges, Array(4).fill({ merge_method: 'squash', sha: job.head }));
+  assert.equal(s.pr.state, 'closed');
+});
+
+test('a PR behind main stays open without a retry until its updated head is reviewed', async () => {
+  const s = scenario();
+  s.refuse = 'behind';
+  await s.run();
+  assert.equal(s.pr.state, 'open');
+  delete s.refuse;
+  s.pr.head.sha = 'c'.repeat(40);
+  await s.run({ ...job, head: s.pr.head.sha });
+  assert.equal(s.assessments, 2);
+  assert.deepEqual(s.merges.map(merge => merge.sha), [job.head, s.pr.head.sha]);
+  assert.equal(s.pr.state, 'closed');
 });
 
 test('a push racing the merge request cannot merge the newer head', async () => {
@@ -121,19 +141,16 @@ for (const [name, change] of [
   });
 }
 
-test('a new head updates the existing feedback and only collapses managed legacy reviews', async () => {
+test('a new head updates the single managed comment and ignores look-alike human comments', async () => {
   const s = scenario('hold');
-  const legacy = { id: 1, node_id: 'old', body: '<!-- example-reviewer:' + job.head + ':' + s.pr.base.sha + ' -->',
-    commit_id: job.head, state: 'COMMENTED', user: { login: app.bot } };
-  s.reviews.push(legacy, { ...legacy, node_id: 'human', user: { login: 'kaihendry' } });
   s.comments.push({ id: 40, user: { login: 'kaihendry' }, body: '<!-- example-reviewer:check-summary -->' });
   await s.run();
   s.pr.head.sha = 'c'.repeat(40);
   s.decision = 'approve';
   await s.run({ ...job, head: s.pr.head.sha });
-  assert.deepEqual(s.minimized, ['old']);
   assert.deepEqual(s.checks.map(run => run.conclusion), ['failure', 'success']);
   assert.equal(s.comments.length, 2);
+  assert.equal(s.comments[0].body, '<!-- example-reviewer:check-summary -->');
   assert.match(s.comments[1].body, /ccccccc/);
   assert.match(s.comments[1].body, /Approved/);
   assert.equal(s.merges[0].sha, s.pr.head.sha);
@@ -142,7 +159,7 @@ test('a new head updates the existing feedback and only collapses managed legacy
 test('a different app cannot supply a successful check', async () => {
   const s = scenario('hold');
   s.checks.push({ app: { id: 456 }, head_sha: job.head, id: 9, name: 'AgentCore review',
-    external_id: 'pr/42/base/' + s.pr.base.sha, status: 'completed', conclusion: 'success' });
+    external_id: 'pr/42', status: 'completed', conclusion: 'success' });
   await s.run();
   assert.equal(s.checks.at(-1).conclusion, 'failure');
   assert.deepEqual(s.merges, []);
@@ -150,8 +167,8 @@ test('a different app cannot supply a successful check', async () => {
 
 test('infrastructure problems block the check and retry the model', async () => {
   const s = scenario('hold');
-  s.duringReview = () => { throw new Error('Model unavailable'); };
-  await assert.rejects(s.run(), /Model unavailable/);
+  s.duringReview = () => { throw new Error('Reviewer output unusable: stop reason max_tokens'); };
+  await assert.rejects(s.run(), /unusable/);
   assert.equal(s.checks[0].conclusion, 'action_required');
   assert.equal(s.comments.length, 0);
   delete s.duringReview;
@@ -170,22 +187,43 @@ test('a head moving during inference never receives success or replaces visible 
   assert.deepEqual(s.merges, []);
 });
 
-test('a changed base requires a fresh assessment even on the same head', async () => {
+test('a fresh base on the same head reuses the verdict and retries the pinned squash', async () => {
   const s = scenario();
-  s.blocked = true;
+  s.refuse = 'blocked';
   await assert.rejects(s.run(), /Merge blocked/);
   s.pr.base.sha = 'd'.repeat(40);
   s.decision = 'hold';
-  await s.run();
-  assert.deepEqual(s.checks.map(run => run.conclusion), ['success', 'failure']);
-  assert.equal(s.merges.length, 1);
-  assert.equal(s.comments.length, 1);
+  delete s.refuse;
+  await s.run({ ...job, base: s.pr.base.sha });
+  assert.equal(s.assessments, 1);
+  assert.deepEqual(s.checks.map(run => run.external_id), ['pr/42']);
+  assert.deepEqual(s.merges, Array(2).fill({ merge_method: 'squash', sha: job.head }));
+  assert.equal(s.pr.state, 'closed');
 });
 
-test('each explicit re-run assesses the same commit afresh and redelivery reuses its result', async () => {
+test('a legacy base-pinned verdict on the same head is reused after main moves', async () => {
+  const s = scenario('hold');
+  s.checks.push(legacyRun(1, 'pr/42/base/' + 'e'.repeat(40), 'success'));
+  await s.run();
+  assert.equal(s.assessments, 0);
+  assert.equal(s.comments.length, 1);
+  assert.deepEqual(s.merges, [{ merge_method: 'squash', sha: job.head }]);
+});
+
+test('a legacy re-run ID still stops a delayed redelivery from superseding a newer verdict', async () => {
+  const s = scenario();
+  s.checks.push(legacyRun(1, 'pr/42/base/' + 'e'.repeat(40) + '/rerun/' + click, 'failure'),
+    legacyRun(2, 'pr/42', 'failure'));
+  await s.run({ ...job, rerun: click });
+  assert.equal(s.assessments, 0);
+  assert.equal(s.checks.length, 2);
+  assert.deepEqual(s.merges, []);
+});
+
+test('each explicit re-run weighs the prior hold, and redelivery reuses its result', async () => {
   const s = scenario('hold');
   await s.run();
-  const first = { ...job, rerun: '62743004-58bb-4376-9373-18a36d599a27' };
+  const first = { ...job, rerun: click };
   const second = { ...job, rerun: 'b21f42d7-86ff-40f4-87ad-33e5048b0238' };
   await s.run(first);
   await s.run(first);
@@ -193,27 +231,31 @@ test('each explicit re-run assesses the same commit afresh and redelivery reuses
   await s.run(first);
   await s.run();
   assert.equal(s.assessments, 3);
+  assert.deepEqual(s.priors, [undefined, 'Sample verdict.', 'Sample verdict.']);
+  assert.deepEqual(s.checks.map(run => run.external_id), ['pr/42', 'pr/42/rerun/' + click, 'pr/42/rerun/' + second.rerun]);
   assert.deepEqual(s.checks.map(run => run.conclusion), ['failure', 'failure', 'failure']);
   assert.equal(s.comments.length, 1);
   assert.match(s.comments[0].body, /check_run_id=3/);
   assert.deepEqual(s.merges, []);
 });
 
-test('a re-run reviews the current base and can squash exactly the reviewed head after a pass', async () => {
+test('an interrupted re-run keeps the prior hold when SQS retries it', async () => {
   const s = scenario('hold');
   await s.run();
+  s.duringReview = () => { throw new Error('Reviewer output unusable: malformed JSON'); };
+  await assert.rejects(s.run({ ...job, rerun: click }), /unusable/);
+  delete s.duringReview;
   s.decision = 'approve';
-  s.pr.base.sha = 'c'.repeat(40);
-  await s.run({ ...job, rerun: '62743004-58bb-4376-9373-18a36d599a27' });
-  assert.deepEqual(s.checks.map(run => run.conclusion), ['failure', 'success']);
-  assert.ok(s.checks[1].external_id.includes(s.pr.base.sha));
+  await s.run({ ...job, rerun: click });
+  assert.deepEqual(s.priors, [undefined, 'Sample verdict.', 'Sample verdict.']);
+  assert.deepEqual(s.checks.map(run => run.conclusion), ['failure', 'action_required', 'success']);
   assert.deepEqual(s.merges, [{ merge_method: 'squash', sha: job.head }]);
 });
 
 test('a re-run requested on an old PR head cannot review or merge the new head', async () => {
   const s = scenario();
   s.pr.head.sha = 'c'.repeat(40);
-  await s.run({ ...job, rerun: '62743004-58bb-4376-9373-18a36d599a27' });
+  await s.run({ ...job, rerun: click });
   assert.equal(s.assessments, 0);
   assert.deepEqual(s.merges, []);
 });

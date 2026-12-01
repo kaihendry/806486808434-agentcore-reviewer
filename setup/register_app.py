@@ -43,7 +43,7 @@ class Registration(BaseHTTPRequestHandler):
                 "name": APP_NAME, "url": "https://github.com/" + REPO, "public": False,
                 "description": "Review pull requests in kaihendry/example using AWS AgentCore.",
                 "redirect_url": LOCAL + "/callback", "request_oauth_on_install": False,
-                "default_permissions": {"pull_requests": "write", "contents": "write"},
+                "default_permissions": {"checks": "write", "pull_requests": "write", "contents": "write"},
                 "default_events": [],
             }
             return self.page(200, '<form method="post" action="https://github.com/settings/apps/new?state='

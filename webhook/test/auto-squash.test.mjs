@@ -1,66 +1,86 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { processPullRequest } from '../worker.mjs';
-import { formatMarker } from '../review-format.mjs';
 
-const path = '/repos/kaihendry/example/pulls/42';
-const bot = 'example-reviewer[bot]';
+const repo = '/repos/kaihendry/example';
+const path = repo + '/pulls/42';
+const commentsPath = repo + '/issues/42/comments';
+const app = { bot: 'example-reviewer[bot]', appId: 123 };
 const job = { number: 42, head: 'a'.repeat(40) };
 
 function scenario(decision = 'approve') {
   const pr = { state: 'open', draft: false, head: { sha: job.head },
     base: { sha: 'b'.repeat(40), ref: 'main', repo: { id: 1479056322 } } };
-  const state = { reviews: [], merges: [], minimized: [], assessments: 0, pr, settings: {} };
+  const state = { checks: [], comments: [], reviews: [], minimized: [], merges: [], assessments: 0, pr, decision };
   const json = value => ({ json: async () => structuredClone(value) });
   const api = async (route, options = {}) => {
+    const data = options.body && JSON.parse(options.body);
     if (route === path) return json(pr);
-    if (route === path + '/reviews?per_page=100&page=1') return json(state.reviews);
+    if (route.startsWith(repo + '/commits/')) {
+      const url = new URL(route, 'https://api.github.com');
+      const sha = url.pathname.split('/')[5];
+      assert.equal(url.searchParams.get('app_id'), String(app.appId));
+      assert.equal(url.searchParams.get('check_name'), 'AgentCore review');
+      assert.equal(url.searchParams.get('filter'), 'latest');
+      return json({ check_runs: state.checks.filter(run => run.head_sha === sha) });
+    }
+    if (route === repo + '/check-runs' && options.method === 'POST') {
+      assert.equal(data.status, 'in_progress');
+      const run = { ...data, id: state.checks.length + 1, app: { id: app.appId } };
+      state.checks.push(run);
+      return json(run);
+    }
+    if (route.startsWith(repo + '/check-runs/') && options.method === 'PATCH') {
+      const run = state.checks.find(item => item.id === Number(route.split('/').at(-1)));
+      return json(Object.assign(run, data));
+    }
+    if (route === commentsPath + '?per_page=100&page=1') return json(state.comments);
+    if (route === commentsPath && options.method === 'POST') {
+      const comment = { ...data, id: state.comments.length + 1, user: { login: app.bot } };
+      state.comments.push(comment);
+      return json(comment);
+    }
+    if (route.startsWith(repo + '/issues/comments/') && options.method === 'PATCH') {
+      const comment = state.comments.find(item => item.id === Number(route.split('/').at(-1)));
+      return json(Object.assign(comment, data));
+    }
+    if (route === path + '/reviews?per_page=100&page=1') {
+      state.beforeMerge?.();
+      return json(state.reviews);
+    }
     if (route === '/graphql') {
-      const { query, variables } = JSON.parse(options.body);
-      if (variables.ids) {
-        const nodes = variables.ids.map(id => ({ id, isMinimized: state.minimized.includes(id) }));
-        return json({ data: { nodes } });
-      }
+      const { query, variables } = data;
+      if (variables.ids) return json({ data: { nodes: variables.ids.map(id => ({ id, isMinimized: state.minimized.includes(id) })) } });
       assert.match(query, /classifier: OUTDATED/);
       state.minimized.push(variables.id);
-      return json({ data: { minimizeComment: { minimizedComment: { isMinimized: true } } } });
+      return json({ data: {} });
     }
-    if (route === path + '/reviews' && options.method === 'POST') {
-      const submitted = JSON.parse(options.body);
-      const id = state.reviews.length + 1;
-      const review = { ...submitted, id, node_id: 'review-' + id, state: { APPROVE: 'APPROVED', COMMENT: 'COMMENTED' }[submitted.event], user: { login: bot } };
-      state.reviews.push(review);
-      return json(review);
-    }
-    if (route.startsWith(path + '/reviews/')) {
-      state.settings.beforeMerge?.();
-      return json(state.reviews.find(review => review.id === Number(route.split('/').at(-1))));
-    }
-    if (route === path + '/merge') {
-      assert.equal(options.method, 'PUT');
-      const request = JSON.parse(options.body);
-      state.merges.push(request);
-      state.settings.atMerge?.();
-      if (request.sha !== pr.head.sha) throw Object.assign(new Error('Head changed'), { status: 409 });
-      if (state.settings.blocked) throw Object.assign(new Error('Merge blocked'), { status: 405 });
+    if (route === path + '/merge' && options.method === 'PUT') {
+      state.merges.push(data);
+      state.atMerge?.();
+      if (data.sha !== pr.head.sha) throw Object.assign(new Error('Head changed'), { status: 409 });
+      if (state.blocked) throw Object.assign(new Error('Merge blocked'), { status: 405 });
       pr.state = 'closed';
       return json({ merged: true, sha: 'f'.repeat(40) });
     }
     assert.fail(route);
   };
-  state.run = () => processPullRequest(job, bot, api, async () => {
-    state.assessments++;
-    return { decision, summary: 'Sample verdict.', model: null };
+  state.run = (event = job) => processPullRequest(event, app, api, async () => {
+    ++state.assessments;
+    state.duringReview?.();
+    return { decision: state.decision, summary: 'Sample verdict.', model: null };
   });
   return state;
 }
 
-test('a held review is posted once and redelivery never calls merge', async () => {
+test('a held review fails the check once, keeps the PR open and publishes one visible diagram', async () => {
   const s = scenario('hold');
   await s.run();
   await s.run();
-  assert.equal(s.reviews[0].state, 'COMMENTED');
-  assert.equal(s.reviews.length, 1);
+  assert.deepEqual(s.checks.map(run => run.conclusion), ['failure']);
+  assert.equal(s.comments.length, 1);
+  assert.match(s.comments[0].body, /flowchart LR/);
+  assert.ok(s.comments[0].body.includes(s.checks[0].details_url));
   assert.equal(s.assessments, 1);
   assert.equal(s.pr.state, 'open');
   assert.deepEqual(s.merges, []);
@@ -68,20 +88,20 @@ test('a held review is posted once and redelivery never calls merge', async () =
 
 test('resumes a blocked squash without reviewing twice and ignores a merged PR', async () => {
   const s = scenario();
-  s.settings.blocked = true;
+  s.blocked = true;
   await assert.rejects(s.run(), /Merge blocked/);
   assert.equal(s.pr.state, 'open');
-  s.settings.blocked = false;
+  s.blocked = false;
   await s.run();
   await s.run();
   assert.equal(s.assessments, 1);
-  assert.equal(s.reviews.length, 1);
+  assert.deepEqual(s.checks.map(run => run.conclusion), ['success']);
   assert.deepEqual(s.merges, Array(2).fill({ merge_method: 'squash', sha: job.head }));
 });
 
 test('a push racing the merge request cannot merge the newer head', async () => {
   const s = scenario();
-  s.settings.atMerge = () => { s.pr.head.sha = 'c'.repeat(40); };
+  s.atMerge = () => { s.pr.head.sha = 'c'.repeat(40); };
   await s.run();
   assert.equal(s.pr.state, 'open');
   assert.deepEqual(s.merges, [{ merge_method: 'squash', sha: job.head }]);
@@ -91,48 +111,73 @@ for (const [name, change] of [
   ['new head', s => { s.pr.head.sha = 'c'.repeat(40); }],
   ['retargeted PR', s => { s.pr.base.ref = 'release'; }],
   ['draft PR', s => { s.pr.draft = true; }],
-  ['dismissed approval', s => { s.reviews[0].state = 'DISMISSED'; }],
+  ['superseded check', s => { s.checks[0].conclusion = 'cancelled'; }],
 ]) {
   test('skips merge after a ' + name, async () => {
     const s = scenario();
-    s.settings.beforeMerge = () => change(s);
+    s.beforeMerge = () => change(s);
     await s.run();
     assert.deepEqual(s.merges, []);
   });
 }
 
-test('collapses only superseded managed bot reviews and keeps the held verdict visible on redelivery', async () => {
+test('a new head updates the existing feedback and only collapses managed legacy reviews', async () => {
   const s = scenario('hold');
-  const oldHead = 'c'.repeat(40);
-  const body = formatMarker + '\n<!-- example-reviewer:' + oldHead + ':' + s.pr.base.sha + ' -->';
-  const old = { id: 1, node_id: 'old', body, state: 'DISMISSED', commit_id: oldHead, user: { login: bot } };
-  s.reviews.push(old,
-    { ...old, id: 2, node_id: 'hidden' },
-    { ...old, id: 3, node_id: 'human', user: { login: 'kaihendry' } },
-    { ...old, id: 4, node_id: 'other', body: 'An unrelated comment' });
-  s.minimized.push('hidden');
+  const legacy = { id: 1, node_id: 'old', body: '<!-- example-reviewer:' + job.head + ':' + s.pr.base.sha + ' -->',
+    commit_id: job.head, state: 'COMMENTED', user: { login: app.bot } };
+  s.reviews.push(legacy, { ...legacy, node_id: 'human', user: { login: 'kaihendry' } });
+  s.comments.push({ id: 40, user: { login: 'kaihendry' }, body: '<!-- example-reviewer:check-summary -->' });
   await s.run();
+  s.pr.head.sha = 'c'.repeat(40);
+  s.decision = 'approve';
+  await s.run({ ...job, head: s.pr.head.sha });
+  assert.deepEqual(s.minimized, ['old']);
+  assert.deepEqual(s.checks.map(run => run.conclusion), ['failure', 'success']);
+  assert.equal(s.comments.length, 2);
+  assert.match(s.comments[1].body, /ccccccc/);
+  assert.match(s.comments[1].body, /Approved/);
+  assert.equal(s.merges[0].sha, s.pr.head.sha);
+});
+
+test('a different app cannot supply a successful check', async () => {
+  const s = scenario('hold');
+  s.checks.push({ app: { id: 456 }, head_sha: job.head, id: 9, name: 'AgentCore review',
+    external_id: 'pr/42/base/' + s.pr.base.sha, status: 'completed', conclusion: 'success' });
   await s.run();
-  assert.deepEqual(s.minimized, ['hidden', 'old']);
-  assert.equal(s.reviews.at(-1).state, 'COMMENTED');
-  assert.equal(s.reviews.at(-1).commit_id, job.head);
-  assert.equal(s.assessments, 1);
+  assert.equal(s.checks.at(-1).conclusion, 'failure');
   assert.deepEqual(s.merges, []);
 });
 
-test('keeps the earlier feedback visible if the new head moves before the verdict is published', async () => {
+test('infrastructure problems block the check and retry the model', async () => {
   const s = scenario('hold');
-  const oldHead = 'c'.repeat(40);
-  s.reviews.push({ id: 1, node_id: 'old', state: 'COMMENTED', user: { login: bot }, commit_id: oldHead,
-    body: '<!-- example-reviewer:' + oldHead + ':' + s.pr.base.sha + ' -->' });
-  const readApi = async (route, options) => {
-    assert.equal(options, undefined);
-    assert.ok(route === path || route === path + '/reviews?per_page=100&page=1');
-    return { json: async () => route === path ? structuredClone(s.pr) : s.reviews };
-  };
-  await processPullRequest(job, bot, readApi, async () => {
-    s.pr.head.sha = 'd'.repeat(40);
-    return { decision: 'hold', summary: 'Superseded job.', model: null };
-  });
-  assert.equal(s.reviews.length, 1);
+  s.duringReview = () => { throw new Error('Model unavailable'); };
+  await assert.rejects(s.run(), /Model unavailable/);
+  assert.equal(s.checks[0].conclusion, 'action_required');
+  assert.equal(s.comments.length, 0);
+  delete s.duringReview;
+  await s.run();
+  assert.equal(s.checks.at(-1).conclusion, 'failure');
+  assert.equal(s.assessments, 2);
+  assert.deepEqual(s.merges, []);
+});
+
+test('a head moving during inference never receives success or replaces visible feedback', async () => {
+  const s = scenario();
+  s.duringReview = () => { s.pr.head.sha = 'c'.repeat(40); };
+  await s.run();
+  assert.equal(s.checks[0].conclusion, 'cancelled');
+  assert.equal(s.comments.length, 0);
+  assert.deepEqual(s.merges, []);
+});
+
+test('a changed base requires a fresh assessment even on the same head', async () => {
+  const s = scenario();
+  s.blocked = true;
+  await assert.rejects(s.run(), /Merge blocked/);
+  s.pr.base.sha = 'd'.repeat(40);
+  s.decision = 'hold';
+  await s.run();
+  assert.deepEqual(s.checks.map(run => run.conclusion), ['success', 'failure']);
+  assert.equal(s.merges.length, 1);
+  assert.equal(s.comments.length, 1);
 });

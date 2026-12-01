@@ -1,6 +1,6 @@
 # AgentCore reviewer for kaihendry/example
 
-Open a pull request against `main` in `kaihendry/example` to request a review. The GitHub App `806486808434-agentcore-reviewer[bot]` posts an approval on the reviewed commit or comments with its reason for withholding approval. On approval, the worker asks GitHub to squash-merge the exact reviewed head into `main`. A withheld review leaves the PR open for a fix or human review. A new head triggers a fresh review. The bot’s approval alone satisfied the rule on PR #1. [Verified review](https://github.com/kaihendry/example/pull/1#pullrequestreview-6129110048)
+Every change to `main` in `kaihendry/example` goes through a pull request. GitHub requires the **AgentCore review** check from the installed GitHub App. A successful review triggers a squash merge of the exact commit reviewed. A failed check keeps the PR open and blocks merging until an updated revision passes. [Branch ruleset](https://github.com/kaihendry/example/rules/28460742)
 
 GitHub sends a signed repository webhook to a Lambda function URL. The receiver verifies the signature and puts the PR number and commit SHAs on an SQS FIFO queue. A worker fetches the diff from GitHub, checks it against GitHub’s file and line counts, and sends it to Claude Sonnet 5.5 on Bedrock through AgentCore Runtime. Before posting, the worker checks the PR’s head and base again. The service runs in AWS account `806486808434`, region `eu-west-1`.
 
@@ -8,7 +8,7 @@ GitHub sends a signed repository webhook to a Lambda function URL. The receiver 
 
 1. The example repository started empty. Its first commit created `main` with `.github/CODEOWNERS` containing `* @kaihendry`. This gave subsequent PRs a base branch. [Initial commit](https://github.com/kaihendry/example/commit/fca40ad6ee19235e3f4d9b55adbf2fb0d4c7e223)
 2. In **Settings → Rules → Rulesets**, create an active branch ruleset targeting `main`. Leave the bypass list empty, require a PR with one approving review, dismiss stale approvals when the diff changes, block force pushes, and restrict deletion.
-3. The first version required a code-owner review. To let the app’s approval satisfy the rule, clear **Require review from Code Owners** and keep the one-review requirement. GitHub still lists `@kaihendry` as the code owner. [Active ruleset](https://github.com/kaihendry/example/rules/28460742)
+3. The original approval-based deployment cleared **Require review from Code Owners** so the app could approve. Its code is tagged `approval-based-checkpoint`. During migration, keep the one-approval rule until the worker publishes its first check. Then apply the status-check rule under **Connect GitHub** below.
 
 ## Deploy the reviewer
 
@@ -35,25 +35,25 @@ The target account and region already had a `CDKToolkit` stack, so the deploymen
 ## Connect GitHub
 
 1. **Register the review identity once.** Run `python3 setup/register_app.py` and open the loopback URL it prints on the same machine. Click **Register**, choose the `kaihendry` account, and enter the app name. The installed name is `806486808434-agentcore-reviewer`. The callback stores the app ID, slug, and private key in AWS Secrets Manager under `example-reviewer/github-app`.
-2. **Install the app.** On GitHub, choose **Only select repositories → example**. The app requests read/write access to **Contents** and **Pull requests**, plus read access to metadata. These are the permissions used by the bot whose approval counted on PR #1.
+2. **Install the app.** On GitHub, choose **Only select repositories → example**. The app requests read/write access to **Checks**, **Contents**, and **Pull requests**, plus read access to metadata. For an existing installation, save **Checks → Read and write** under the app’s **Permissions & events**, then accept the update from the installation’s **Review request**.
 3. **Connect the event source.** Run `python3 setup/connect_hook.py`. It reads the deployed Lambda URL and signing secret, then creates or updates the repository webhook for `pull_request` events. In **Settings → Webhooks → Recent deliveries**, a successful ping returns HTTP 200. An eligible PR event returns HTTP 202 when AWS queues it.
+4. **Require the check.** Deliver a PR event to the deployed worker. To backfill an open PR, use **Redeliver** on its most recent eligible webhook delivery. Once the app publishes a completed check, run `python3 setup/require_check.py RULESET_ID CHECK_RUN_ID` with the two numeric GitHub IDs. This updates the existing PR ruleset in one request, sets the approving review count to zero and pins the required check to the app ID. For this deployment the ruleset ID is `28460742`.
 
-Registration and installation are already complete for this deployment. The app authenticates the worker to GitHub, and the repository webhook authenticates GitHub deliveries to AWS. Both secrets are held in AWS Secrets Manager.
+The repository webhook signing secret and the app private key are held in AWS Secrets Manager. The webhook authenticates GitHub deliveries to AWS. The worker authenticates to GitHub using a short-lived app installation token scoped to the example repository.
 
-After the bot publishes a new verdict, it collapses its earlier reviews as **outdated**. The current verdict stays visible, and the earlier reviews can be expanded from the PR timeline.
+On an eligible webhook the worker opens a check on the PR head. It records a success for approval, a failure for withheld approval, or an interrupted check if inference fails. Each push gets its own check on the new SHA. The worker updates one comment in the PR conversation with the latest verdict and a link to the check. Older check runs remain on their respective commits. After the replacement comment is visible, the worker collapses its legacy submitted reviews as outdated.
 
 Each review includes a short finding, a Mermaid flowchart of the changed path, the Bedrock model ID, and the input and output token counts returned by Bedrock. The estimated USD model cost covers that inference call at regional on-demand list prices. The rates for Claude Sonnet 5.5 in Ireland are $2.20 per million input tokens and $11.00 per million output tokens (AWS Price List, 2026-12-01). Infrastructure and account-specific billing adjustments are separate.
 
 ## Verify a review
 
-Open a non-draft PR against `main`, mark a draft ready for review, or push a new commit to an open PR. To inspect the original verification PR, run the following command.
+Open a non-draft PR against `main`, mark a draft ready for review, or push a new commit. The Checks tab shows the result for the current head. For the duplicate-cursor regression in PR #3, the following command shows the required check and its conclusion.
 
 ```sh
-gh pr view 1 --repo kaihendry/example \
-  --json headRefOid,reviewDecision,mergeStateStatus,reviews \
-  --jq '{head: .headRefOid, reviewDecision, mergeStateStatus, reviews: [.reviews[] | {by: .author.login, state, commit: .commit.oid}]}'
+gh pr checks 3 --required --repo kaihendry/example
+gh pr view 3 --repo kaihendry/example --json headRefOid,mergeStateStatus
 ```
 
-On 2026-12-01, GitHub recorded the bot’s `APPROVED` review on head `9eb70f9` and reported `mergeStateStatus: CLEAN`. PR #2 exercised both merge outcomes. Its first revision returned a duplicate cursor value and stayed open after the bot withheld approval. The fix passed the doctest, received approval, and landed on main as one squash commit. [Test PR](https://github.com/kaihendry/example/pull/2) · [Squash commit](https://github.com/kaihendry/example/commit/96f4beb83a48635d49230ccbacb13af877eca333)
+During the migration, GitHub blocked the documentation PR while its check was missing. Once the check passed, the app squash-merged it as `3b74e89`. The pagination change in PR #3 failed because its page includes the cursor value again. [Passing check](https://github.com/kaihendry/example/pull/1/checks?check_run_id=142636603140) · [Squash commit](https://github.com/kaihendry/example/commit/3b74e89efa07edca1f3ad6dcf971f7f611767aab) · [Failing check](https://github.com/kaihendry/example/pull/3/checks?check_run_id=142636325598)
 
-For a queued delivery with no review, inspect the worker log in CloudWatch. The stack outputs include `WorkerName` and `DeadLetterQueueUrl`. If GitHub blocks a merge, the job retries through SQS. A retry reuses an active bot approval for the same head and base. Failed jobs eventually move to the dead-letter queue. After correcting a failure, GitHub’s **Redeliver** action can queue the PR event again.
+The worker fetches the current head and base before recording a verdict and before squash-merging. It sends the reviewed head SHA in the merge request. A retry for the same head and base reuses a completed verdict, so retrying a blocked merge also reuses the model result. Infrastructure failures retry through SQS. The CloudFormation outputs include `WorkerName` for the CloudWatch log and `DeadLetterQueueUrl` for jobs that exhausted their retries. After fixing an infrastructure failure, redeliver the webhook. To address a failed review, push a fix.

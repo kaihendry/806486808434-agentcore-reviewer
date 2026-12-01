@@ -1,4 +1,4 @@
-import { formatMarker, reviewBody } from './review-format.mjs';
+import { reviewBody } from './review-format.mjs';
 import { createSign, randomUUID } from 'node:crypto';
 import { BedrockAgentCoreClient, InvokeAgentRuntimeCommand } from '@aws-sdk/client-bedrock-agentcore';
 import { GetSecretValueCommand, SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
@@ -7,6 +7,8 @@ const secrets = new SecretsManagerClient();
 const runtime = new BedrockAgentCoreClient({ maxAttempts: 1 });
 const repo = '/repos/kaihendry/example';
 const maxBytes = 96000;
+const checkName = 'AgentCore review';
+const commentMarker = '<!-- example-reviewer:check-summary -->';
 
 async function github(path, token, options = {}) {
   const headers = { Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json',
@@ -30,11 +32,11 @@ async function credentials() {
   const claims = encode({ alg: 'RS256', typ: 'JWT' }) + '.' + encode({ iat: now - 60, exp: now + 300, iss: id });
   const jwt = claims + '.' + createSign('RSA-SHA256').update(claims).sign(pem, 'base64url');
   const install = await (await github(repo + '/installation', jwt)).json();
-  const permissions = { pull_requests: 'write', contents: install.permissions.contents === 'write' ? 'write' : 'read' };
+  const permissions = { checks: 'write', pull_requests: 'write', contents: 'write' };
   const result = await github('/app/installations/' + install.id + '/access_tokens', jwt, {
     method: 'POST', body: JSON.stringify({ repository_ids: [1479056322], permissions }),
   });
-  return { token: (await result.json()).token, bot: slug + '[bot]' };
+  return { token: (await result.json()).token, appId: install.app_id, bot: slug + '[bot]' };
 }
 
 function current(pr, job) {
@@ -115,7 +117,7 @@ async function reviewDiff(path, api, pr) {
   const response = await runtime.send(new InvokeAgentRuntimeCommand({
     agentRuntimeArn: process.env.RUNTIME_ARN, runtimeSessionId: randomUUID(),
     contentType: 'application/json', accept: 'application/json', payload: Buffer.from(JSON.stringify({ diff })),
-  }));
+  }), { abortSignal: AbortSignal.timeout(70000) });
   const decision = JSON.parse(await response.response.transformToString());
   if (!['approve', 'hold'].includes(decision.decision) || typeof decision.summary !== 'string' || !decision.summary.trim()
       || typeof decision.model !== 'string' || !decision.usage) {
@@ -124,31 +126,45 @@ async function reviewDiff(path, api, pr) {
   return decision;
 }
 
-async function publishReview(api, path, head, review, marker, previous) {
-  const approved = review.decision === 'approve';
-  const body = reviewBody(review, marker);
-  const reviewsPath = path + '/reviews';
-  if (previous && previous.state === (approved ? 'APPROVED' : 'COMMENTED')) {
-    // A redelivery can refresh the old format in place on the same head and base.
-    return (await api(reviewsPath + '/' + previous.id, { method: 'PUT', body: JSON.stringify({ body }) })).json();
-  }
-  let event = approved ? 'APPROVE' : 'COMMENT';
-  if (!approved && previous?.state === 'APPROVED') event = 'REQUEST_CHANGES';
-  return (await api(reviewsPath, { method: 'POST', body: JSON.stringify({ event, commit_id: head, body }) })).json();
+function write(api, path, method, data) {
+  return api(path, { method, body: JSON.stringify(data) }).then(response => response.json());
 }
 
-export async function processPullRequest(job, bot, api, assess = reviewDiff) {
-  if (!Number.isSafeInteger(job.number) || job.number < 1) throw new Error('Invalid PR number');
+async function latestCheck(api, job, appId) {
+  const query = new URLSearchParams({ check_name: checkName, app_id: appId, filter: 'latest' });
+  const { check_runs: runs } = await (await api(repo + '/commits/' + job.head + '/check-runs?' + query)).json();
+  return runs.filter(run => run.app?.id === appId && run.name === checkName && run.head_sha === job.head)
+    .sort((a, b) => b.id - a.id)[0];
+}
+
+async function syncFeedback(api, path, job, bot, run) {
+  const commentsPath = repo + '/issues/' + job.number + '/comments';
+  const body = [run.output.summary, '[Check for `' + job.head.slice(0, 7) + '`](' + run.details_url + ')', commentMarker].join('\n\n');
+  let previous;
+  for (let page = 1; ; ++page) {
+    const comments = await (await api(commentsPath + '?per_page=100&page=' + page)).json();
+    previous = comments.find(comment => comment.user?.login === bot && comment.body?.endsWith(commentMarker));
+    if (previous || comments.length < 100) break;
+  }
+  if (!previous) await write(api, commentsPath, 'POST', { body });
+  else if (previous.body !== body) await write(api, repo + '/issues/comments/' + previous.id, 'PATCH', { body });
+
+  // Collapse legacy submitted reviews only after the replacement feedback is visible.
+  try {
+    await collapseOlderReviews(api, await botReviews(path, api, bot));
+  } catch (error) {
+    console.warn(JSON.stringify({ number: job.number, cleanupError: error.message }));
+  }
+}
+
+export async function processPullRequest(job, { appId, bot }, api, assess = reviewDiff) {
+  if (!Number.isSafeInteger(job.number) || job.number < 1 || !/^[a-f0-9]{40}$/.test(job.head)) throw new Error('Invalid PR job');
   const path = repo + '/pulls/' + job.number;
+  const checks = repo + '/check-runs';
   const readPR = async () => (await api(path)).json();
   const pr = await readPR();
   if (!current(pr, job)) return;
-  const marker = '<!-- example-reviewer:' + job.head + ':' + pr.base.sha + ' -->';
-  const history = await botReviews(path, api, bot);
-  let review = history.findLast(item => item.commit_id === job.head && item.body.includes(marker));
-  if (review?.state === 'DISMISSED') return;
-  // A branch can return to an earlier SHA. Publish a fresh visible verdict in that case.
-  if (review && review.id !== history.at(-1).id) review = undefined;
+  const externalId = 'pr/' + job.number + '/base/' + pr.base.sha;
 
   async function stillCurrent() {
     const latest = await readPR();
@@ -157,26 +173,37 @@ export async function processPullRequest(job, bot, api, assess = reviewDiff) {
     return true;
   }
 
-  if (!review?.body?.includes(formatMarker)) {
-    const decision = await assess(path, api, pr);
-    if (!await stillCurrent()) return;
-    review = await publishReview(api, path, job.head, decision, marker, review);
-    console.info(JSON.stringify({ number: job.number, head: job.head, state: review.state, review: review.id }));
-  }
-  const older = history.filter(item => item.id < review.id && item.node_id);
-  if (older.length) {
-    if (!await stillCurrent()) return;
-    try {
-      await collapseOlderReviews(api, older);
-    } catch (error) {
-      // Cleanup is cosmetic. A later delivery can retry it independently of the merge.
-      console.warn(JSON.stringify({ number: job.number, cleanupError: error.message }));
+  let run = await latestCheck(api, job, appId);
+  const sameBase = run?.external_id === externalId;
+  const reusable = sameBase && run.status === 'completed' && ['success', 'failure'].includes(run.conclusion);
+  if (!reusable) {
+    if (!sameBase || run.status === 'completed') {
+      run = await write(api, checks, 'POST', { name: checkName, head_sha: job.head, external_id: externalId, status: 'in_progress' });
     }
+    const update = (conclusion, title, summary) => write(api, checks + '/' + run.id, 'PATCH', {
+      status: 'completed', conclusion, output: { title, summary },
+      details_url: 'https://github.com/kaihendry/example/pull/' + job.number + '/checks?check_run_id=' + run.id,
+    });
+    let verdict;
+    try {
+      verdict = await assess(path, api, pr);
+      if (!await stillCurrent()) {
+        await update('cancelled', 'Review superseded', 'The pull request changed while the review was running.');
+        return;
+      }
+    } catch (error) {
+      await update('action_required', 'Review interrupted', 'The worker could not complete this review. Check its AWS logs if retries are exhausted.');
+      throw error;
+    }
+    const approved = verdict.decision === 'approve';
+    run = await update(approved ? 'success' : 'failure', approved ? 'Approved' : 'Approval withheld', reviewBody(verdict));
+    console.info(JSON.stringify({ number: job.number, head: job.head, check: run.id, conclusion: run.conclusion }));
   }
-  // On redelivery, resume after a successful review if the merge previously failed.
-  if (review.state !== 'APPROVED') return;
-  const active = await (await api(path + '/reviews/' + review.id)).json();
-  if (active.state !== 'APPROVED' || active.user.login !== bot || active.commit_id !== job.head) return;
+  if (!await stillCurrent()) return;
+  await syncFeedback(api, path, job, bot, run);
+  if (run.conclusion !== 'success') return;
+  const active = await latestCheck(api, job, appId);
+  if (active?.id !== run.id || active.external_id !== externalId || active.status !== 'completed' || active.conclusion !== 'success') return;
   if (!await stillCurrent()) return;
   try {
     const merged = await (await api(path + '/merge', {
@@ -194,7 +221,7 @@ export async function processPullRequest(job, bot, api, assess = reviewDiff) {
 export async function handler(event) {
   for (const record of event.Records) {
     const job = JSON.parse(record.body);
-    const { token, bot } = await credentials();
-    await processPullRequest(job, bot, (path, options) => github(path, token, options));
+    const { token, ...app } = await credentials();
+    await processPullRequest(job, app, (path, options) => github(path, token, options));
   }
 }

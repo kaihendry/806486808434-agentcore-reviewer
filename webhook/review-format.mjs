@@ -3,7 +3,6 @@
 const modelRates = {
   'eu.anthropic.claude-sonnet-5-5': { input: 2.20, output: 11.00 },
 };
-export const formatMarker = '<!-- example-review-format:2 -->';
 
 function oneLine(text, limit) {
   const line = text.replace(/\s+/gu, ' ').trim();
@@ -42,8 +41,8 @@ function metering({ model, usage }) {
   return '`' + id + '` · ' + tokens + ' tokens' + cache + ' · ' + price;
 }
 
-export function reviewBody(review, marker) {
+export function reviewBody(review) {
   const title = review.decision === 'approve' ? 'Approved' : 'Approval withheld';
   return ['**' + title + '.** ' + summaryText(review.summary), flowDiagram(review.flow, review.decision),
-    metering(review), formatMarker + '\n' + marker].join('\n\n');
+    metering(review)].join('\n\n');
 }

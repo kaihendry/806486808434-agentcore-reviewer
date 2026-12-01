@@ -40,6 +40,8 @@ The target account and region already had a `CDKToolkit` stack, so the deploymen
 
 Registration and installation are already complete for this deployment. The app authenticates the worker to GitHub, and the repository webhook authenticates GitHub deliveries to AWS. Both secrets are held in AWS Secrets Manager.
 
+Each review includes a short finding, a Mermaid flowchart of the changed path, the Bedrock model ID, and the input and output token counts returned by Bedrock. The estimated USD model cost covers that inference call at regional on-demand list prices. The rates for Claude Sonnet 5.5 in Ireland are $2.20 per million input tokens and $11.00 per million output tokens (AWS Price List, 2026-12-01). Infrastructure and account-specific billing adjustments are separate.
+
 ## Verify a review
 
 Open a non-draft PR against `main`, mark a draft ready for review, or push a new commit to an open PR. To inspect the original verification PR, run the following command.

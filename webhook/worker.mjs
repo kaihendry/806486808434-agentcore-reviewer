@@ -1,3 +1,4 @@
+import { formatMarker, reviewBody } from './review-format.mjs';
 import { createSign, randomUUID } from 'node:crypto';
 import { BedrockAgentCoreClient, InvokeAgentRuntimeCommand } from '@aws-sdk/client-bedrock-agentcore';
 import { GetSecretValueCommand, SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
@@ -37,11 +38,16 @@ function current(pr, job) {
     pr.head.sha === job.head;
 }
 
-async function alreadyReviewed(path, token, marker, bot) {
+async function previousReview(path, token, marker, bot) {
+  let previous;
   for (let page = 1; ; ++page) {
     const reviews = await (await github(path + '/reviews?per_page=100&page=' + page, token)).json();
-    if (reviews.some(r => r.user.login === bot && r.body.includes(marker))) return true;
-    if (reviews.length < 100) return false;
+    for (const review of reviews) {
+      if (review.user.login !== bot || !review.body.includes(marker)) continue;
+      if (review.body.includes(formatMarker)) return review;
+      previous = review;
+    }
+    if (reviews.length < 100) return previous;
   }
 }
 
@@ -59,7 +65,8 @@ export function completeDiff(diff, pr) {
 }
 
 async function reviewDiff(path, token, pr) {
-  const hold = { decision: 'hold', summary: 'I could not inspect the complete change. A human review is needed.' };
+  const hold = { decision: 'hold', summary: 'The complete diff could not be inspected.',
+    model: null, flow: ['Pull request diff', 'Incomplete or oversized diff', 'Human review'] };
   if (pr.changed_files > 150 || pr.additions + pr.deletions > 3000) return hold;
   let result;
   try {
@@ -82,7 +89,8 @@ async function reviewDiff(path, token, pr) {
     contentType: 'application/json', accept: 'application/json', payload: Buffer.from(JSON.stringify({ diff })),
   }));
   const decision = JSON.parse(await response.response.transformToString());
-  if (!['approve', 'hold'].includes(decision.decision) || typeof decision.summary !== 'string' || !decision.summary.trim()) {
+  if (!['approve', 'hold'].includes(decision.decision) || typeof decision.summary !== 'string' || !decision.summary.trim()
+      || typeof decision.model !== 'string' || !decision.usage) {
     throw new Error('Invalid reviewer response');
   }
   return decision;
@@ -98,18 +106,25 @@ export async function handler(event) {
     const pr = await readPR();
     if (!current(pr, job)) continue;
     const marker = '<!-- example-reviewer:' + job.head + ':' + pr.base.sha + ' -->';
-    if (await alreadyReviewed(path, token, marker, bot)) continue;
-    const { decision, summary } = await reviewDiff(path, token, pr);
+    const previous = await previousReview(path, token, marker, bot);
+    if (previous?.body.includes(formatMarker) || previous?.state === 'DISMISSED') continue;
+    const review = await reviewDiff(path, token, pr);
     const latest = await readPR();
     if (!current(latest, job)) continue;
     if (latest.base.sha !== pr.base.sha) throw new Error('Base moved during review. Retry on the current base.');
-    const kind = decision === 'approve' ? 'APPROVE' : 'COMMENT';
-    const intro = kind === 'APPROVE' ? 'AgentCore approved this revision.' : 'AgentCore withheld approval.';
-    // Quote the model text to avoid rendering arbitrary links, HTML or mentions as bot instructions.
-    const explanation = summary.slice(0, 2000).replaceAll('@', '@\u200b').split(/\r?\n/).map(s => '    ' + s).join('\n');
-    const result = await github(path + '/reviews', token, { method: 'POST', body: JSON.stringify({
-      event: kind, commit_id: job.head, body: intro + '\n\n' + explanation + '\n\n' + marker,
-    }) });
+    const approved = review.decision === 'approve';
+    const body = reviewBody(review, marker);
+    const reviewsPath = path + '/reviews';
+    let result;
+    if (previous && previous.state === (approved ? 'APPROVED' : 'COMMENTED')) {
+      // A redelivery can refresh the old format in place on the same head and base.
+      result = await github(reviewsPath + '/' + previous.id, token, { method: 'PUT', body: JSON.stringify({ body }) });
+    } else {
+      let event = approved ? 'APPROVE' : 'COMMENT';
+      if (!approved && previous?.state === 'APPROVED') event = 'REQUEST_CHANGES';
+      result = await github(reviewsPath, token, { method: 'POST',
+        body: JSON.stringify({ event, commit_id: job.head, body }) });
+    }
     const posted = await result.json();
     console.info(JSON.stringify({ number: job.number, head: job.head, state: posted.state, review: posted.id }));
   }

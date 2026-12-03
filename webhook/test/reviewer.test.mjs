@@ -20,12 +20,11 @@ test('unusable reviewer output interrupts the review instead of holding it', () 
   assert.throws(() => parseVerdict('<html>'), SyntaxError);
 });
 
-test('genuine holds and opaque-diff holds remain verdicts', () => {
+test('genuine holds remain verdicts; only the worker holds without a model', () => {
   const hold = { model, usage, decision: 'hold', summary: 'Page 2 repeats the cursor.', flow: ['a', 'b'] };
   assert.deepEqual(parseVerdict(JSON.stringify(hold)), hold);
   const opaque = { model: null, decision: 'hold', summary: 'The diff exceeds the reviewer input limit.' };
-  assert.deepEqual(parseVerdict(JSON.stringify(opaque)), opaque);
-  assert.throws(() => parseVerdict(JSON.stringify({ ...opaque, decision: 'approve' })), /Invalid reviewer response/);
+  assert.throws(() => parseVerdict(JSON.stringify(opaque)), /Invalid reviewer response/);
 });
 
 test('bounds untrusted PR context and sends a prior finding only when there is one', () => {

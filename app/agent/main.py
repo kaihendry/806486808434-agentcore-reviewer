@@ -33,17 +33,14 @@ def text(payload, key, limit):
 
 @app.entrypoint
 def invoke(payload, context):
-    diff = payload.get("diff")
-    if not isinstance(diff, str) or not 0 < len(diff.encode()) <= 96000:
-        return {"decision": "hold", "summary": "The diff exceeds the reviewer input limit.",
-                "flow": ["Pull request diff", "Input limit", "Human review"], "model": None}
+    # webhook/worker.mjs reviewDiff sends only a complete diff of at most 96,000 bytes and holds anything else itself.
     review = {"title": text(payload, "title", 256), "description": text(payload, "description", 4000)}
     if prior := text(payload, "prior", 500):
         review["prior_finding"] = prior
     result = bedrock.converse(
         modelId=MODEL,
         system=[{"text": SYSTEM}],
-        messages=[{"role": "user", "content": [{"text": json.dumps({**review, "diff": diff})}]}],
+        messages=[{"role": "user", "content": [{"text": json.dumps({**review, "diff": payload["diff"]})}]}],
         # This output budget covers reasoning and the final JSON verdict.
         inferenceConfig={"maxTokens": 2048},
     )

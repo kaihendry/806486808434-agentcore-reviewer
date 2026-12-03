@@ -67,10 +67,8 @@ export function reviewPayload(diff, pr, prior) {
 export function parseVerdict(text) {
   const reply = JSON.parse(text);
   if (reply?.error) throw new Error('Reviewer output unusable: ' + String(reply.error).slice(0, 80));
-  const ran = typeof reply?.model === 'string' && reply.usage;
-  const skipped = reply?.model === null && reply.decision === 'hold';
   if (!['approve', 'hold'].includes(reply?.decision) || typeof reply.summary !== 'string' || !reply.summary.trim()
-      || !(ran || skipped)) {
+      || typeof reply.model !== 'string' || !reply.usage) {
     throw new Error('Invalid reviewer response');
   }
   return reply;
@@ -142,6 +140,7 @@ export async function queueSuiteReviews(job, appId, api, send = enqueue) {
 async function syncFeedback(api, job, bot, run) {
   const commentsPath = repo + '/issues/' + job.number + '/comments';
   const checkUrl = 'https://github.com/kaihendry/example/pull/' + job.number + '/checks?check_run_id=' + run.id;
+  // The comment repeats the check summary: reviewBody's finding, Mermaid diagram and cost, or an override wrapping them.
   const parts = [run.output.summary];
   if (overridable(run) && run.conclusion === 'failure') {
     parts.push('To override this hold, a reviewer with write access other than the PR author can submit an **Approve** review starting with `/override-agentcore <reason>`.');

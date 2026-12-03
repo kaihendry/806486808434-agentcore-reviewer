@@ -34,7 +34,7 @@ export class AgentCoreStack extends Stack {
       exclude: ['test', 'test/**'],
     });
     const receiver = new lambda.Function(this, 'Receive', {
-      runtime: lambda.Runtime.NODEJS_22_X, handler: 'receiver.handler', code,
+      runtime: lambda.Runtime.NODEJS_24_X, handler: 'receiver.handler', code,
       timeout: Duration.seconds(10), memorySize: 256,
       environment: { HOOK_SECRET: hookSecret.secretArn, QUEUE_URL: queue.queueUrl },
     });
@@ -42,7 +42,7 @@ export class AgentCoreStack extends Stack {
     queue.grantSendMessages(receiver);
     const url = receiver.addFunctionUrl({ authType: lambda.FunctionUrlAuthType.NONE });
     const worker = new lambda.Function(this, 'Review', {
-      runtime: lambda.Runtime.NODEJS_22_X, handler: 'worker.handler', code,
+      runtime: lambda.Runtime.NODEJS_24_X, handler: 'worker.handler', code,
       timeout: Duration.minutes(2), memorySize: 512,
       environment: { APP_SECRET: appSecret.secretName, RUNTIME_ARN: runtime.runtimeArn, QUEUE_URL: queue.queueUrl },
     });
